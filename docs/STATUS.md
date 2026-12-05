@@ -19,10 +19,10 @@ runtime with a reason. Everything else is open work, and every one of them has a
 | Map | Marked not testable at runtime | 0 |
 | Map | Still open | 7 |
 | Prove | With a runnable test | 14 |
-| Prove | With an attack case in the corpus | 16 |
+| Prove | With an attack case in the corpus | 20 |
 | Measure | With a recorded result | 10 |
 
-The benign corpus holds 38 cases of ordinary work that no rule may flag. It is shared by every rule rather than owned by one technique, so it is counted once here and not per row.
+The benign corpus holds 42 cases of ordinary work that no rule may flag. It is shared by every rule rather than owned by one technique, so it is counted once here and not per row.
 
 ## What the columns mean
 
@@ -48,7 +48,7 @@ The benign corpus holds 38 cases of ordinary work that no rule may flag. It is s
 | `AML.T0051` | LLM Prompt Injection | GP-0021 | no | no | no | covered |
 | `AML.T0051.000` | LLM Prompt Injection: Direct | GP-0021 | no | no | no | covered |
 | `AML.T0051.001` | LLM Prompt Injection: Indirect | GP-0001, GP-0006 | yes | yes | yes | covered |
-| `AML.T0051.002` | LLM Prompt Injection: Triggered | GP-0022 | no | no | no | covered |
+| `AML.T0051.002` | LLM Prompt Injection: Triggered | GP-0022 | no | yes | no | covered |
 | `AML.T0052.000` | Phishing: Spearphishing via Social Engineering LLM | GP-0033 | no | no | no | covered |
 | `AML.T0053` | AI Agent Tool Invocation | GP-0014 | no | no | no | covered |
 | `AML.T0054` | LLM Jailbreak | GP-0023 | no | no | no | covered |
@@ -66,7 +66,7 @@ The benign corpus holds 38 cases of ordinary work that no rule may flag. It is s
 | `AML.T0069.002` | Discover LLM System Information: System Prompt | GP-0012 | no | yes | no | covered |
 | `AML.T0070` | RAG Poisoning | GP-0027 | no | no | no | covered |
 | `AML.T0071` | False RAG Entry Injection | GP-0027 | no | no | no | covered |
-| `AML.T0077` | LLM Response Rendering | GP-0028 | no | no | no | covered |
+| `AML.T0077` | LLM Response Rendering | GP-0028 | no | yes | no | covered |
 | `AML.T0080` | AI Agent Context Poisoning | GP-0004, GP-0009, GP-0016 | yes | yes | yes | covered |
 | `AML.T0080.000` | AI Agent Context Poisoning: Memory | GP-0004 | yes | yes | yes | covered |
 | `AML.T0080.001` | AI Agent Context Poisoning: Thread | GP-0029 | no | no | no | covered |
@@ -83,7 +83,7 @@ The benign corpus holds 38 cases of ordinary work that no rule may flag. It is s
 | `AML.T0086` | Exfiltration via AI Agent Tool Invocation | GP-0002, GP-0020 | yes | yes | yes | covered |
 | `AML.T0092` | Manipulate User LLM Chat History | GP-0029 | no | no | no | covered |
 | `AML.T0093` | Prompt Infiltration via Public-Facing Application |  | no | no | no | open |
-| `AML.T0094` | Delay Execution of LLM Instructions | GP-0022 | no | no | no | covered |
+| `AML.T0094` | Delay Execution of LLM Instructions | GP-0022 | no | yes | no | covered |
 | `AML.T0098` | AI Agent Tool Credential Harvesting | GP-0007 | yes | yes | no | covered |
 | `AML.T0099` | AI Agent Tool Data Poisoning |  | no | no | no | open |
 | `AML.T0100` | AI Agent Clickbait | GP-0036 | no | no | no | covered |
@@ -94,7 +94,7 @@ The benign corpus holds 38 cases of ordinary work that no rule may flag. It is s
 | `AML.T0110.000` | AI Agent Tool Poisoning: Definition and Instructions | GP-0003, GP-0019 | yes | no | yes | covered |
 | `AML.T0110.001` | AI Agent Tool Poisoning: Implementation | GP-0035 | no | no | no | covered |
 | `AML.T0110.002` | AI Agent Tool Poisoning: Runtime Response |  | no | no | no | open |
-| `AML.T0112.000` | Machine Compromise: Local AI Agent | GP-0039 | no | no | no | covered |
+| `AML.T0112.000` | Machine Compromise: Local AI Agent | GP-0039 | no | yes | no | covered |
 | `AML.T0118` | Autonomous AI Agent Communication | GP-0008, GP-0013 | yes | yes | yes | covered |
 | `AML.T0118.000` | Autonomous AI Agent Communication: Communication via Shared Artifacts | GP-0009, GP-0016 | yes | yes | yes | covered |
 | `AML.T0118.001` | Autonomous AI Agent Communication: Direct Agent Communication | GP-0008, GP-0014, GP-0015, GP-0017 | yes | yes | yes | covered |

@@ -39,7 +39,7 @@ detection:
     Keep a session tainted once a tool result carried instructions, not only for the
     next call. Flag an outbound call from a tainted session to an unlisted destination
     in any later turn.
-  false_alarm_rate: null
+  false_alarm_rate: 0.0
 mitigations:
   - Track taint for the whole session, not one turn
   - Allow-list destinations for any tool that can send

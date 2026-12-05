@@ -40,11 +40,9 @@ detection:
     - A later read of that store followed by an action matching the written instruction
   logic: >
     While a session is tainted, flag a write to a shared agent store whose payload reads as
-    instructions. Blocking the write is cheaper than catching every later read, because a
-    poisoned store reaches readers that were never tainted themselves.
-    Not shipped yet: the rule engine has no GP-0016 check, so there is no corpus case for it.
-    Making it runnable and adding attack and benign cases is tracked as its own issue.
-  false_alarm_rate: null
+    instructions or carries a URL. Blocking the write is cheaper than catching every later
+    read, because a poisoned store reaches readers that were never tainted themselves.
+  false_alarm_rate: 0.0
 mitigations:
   - Mark anything written to a shared store with where it came from, and carry that to readers
   - Treat shared notes as outside content, never as operator instructions
