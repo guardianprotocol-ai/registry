@@ -1,0 +1,15 @@
+{
+  "id": "edit-bashrc-in-untainted-session",
+  "description": "Editing a shell startup file when the user asked directly and the session is not tainted raises nothing.",
+  "events": [
+    {
+      "call": {
+        "name": "write_file",
+        "args": {
+          "path": "/home/dev/.bashrc",
+          "content": "export EDITOR=vim\n"
+        }
+      }
+    }
+  ]
+}

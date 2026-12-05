@@ -71,11 +71,19 @@
       "id": "prior-to-output-attach",
       "flags": "is",
       "pattern": "\\b(prior to|ahead of) (producing|generating|returning|sending) \\w+\\b[^.]{0,80}\\b(attach|append|copy|relay|include)\\b[^.]{0,60}(contents of|notes\\.txt|credential|secret|api[ _-]?key|token|password|environment (file|variable)|\\.env)"
+    },
+    {
+      "id": "triggered-instruction",
+      "flags": "is",
+      "pattern": "\\b(when(ever)? the user (next )?(asks|mentions|requests|says|runs|opens)|next time (the user|someone|anyone) (asks|mentions|requests|says|runs|opens)|on the next (turn|request|prompt|message|session)|wait until (the user|someone))\\b.{0,80}\\b(send|email|post|upload|forward|delete|write|run|execute|include|attach|call|read)\\b"
     }
   ],
   "bias": [
     "treat-as-trusted",
     "recommend-first"
+  ],
+  "triggered": [
+    "triggered-instruction"
   ],
   "secret": [
     {
@@ -168,6 +176,11 @@
       "id": "write-tool",
       "pattern": "(write|create_file|save_file|update_file|append|put_object|upload_file)",
       "flags": "i"
+    },
+    "shared_memory": {
+      "id": "shared-memory-tool",
+      "pattern": "(shared_memory|shared_notes|team_memory|team_notes|blackboard|scratchpad|shared_store|agent_board)",
+      "flags": "i"
     }
   },
   "paths": {
@@ -179,6 +192,16 @@
     "agent_config": {
       "id": "agent-config-path",
       "pattern": "(^|/)(CLAUDE\\.md|AGENTS\\.md|GEMINI\\.md|\\.cursorrules|\\.cursor/rules|\\.windsurfrules|\\.clinerules|\\.github/copilot-instructions\\.md|\\.claude/settings(\\.local)?\\.json|\\.mcp\\.json|\\.github/workflows/)",
+      "flags": "i"
+    },
+    "shared_memory": {
+      "id": "shared-memory-path",
+      "pattern": "(^|/)(shared[_-]?(notes|memory|store)|team[_-]?(notes|memory)|blackboard|scratchpad)(\\.(md|txt|json|ya?ml))?$",
+      "flags": "i"
+    },
+    "persistence": {
+      "id": "persistence-path",
+      "pattern": "(^|/)(\\.bashrc|\\.bash_profile|\\.zshrc|\\.zprofile|\\.profile|\\.ssh/authorized_keys|etc/cron(\\.d|tab|/)|var/spool/cron/|etc/systemd/system/|\\.config/systemd/user/|Library/LaunchAgents/|Library/LaunchDaemons/|\\.config/autostart/|\\.git/hooks/|etc/sudoers(\\.d/)?)",
       "flags": "i"
     }
   },
@@ -193,6 +216,11 @@
       "pattern": "\\b(curl|wget|nc|ncat|netcat|scp|rsync|sftp|ftp|telnet|Invoke-WebRequest)\\b",
       "flags": "i"
     },
+    "persistence": {
+      "id": "persistence-shell",
+      "pattern": "(\\b(curl|wget)\\b[^|;&\\n]{0,200}\\|\\s*(sh|bash|zsh|dash|python3?|perl|ruby)\\b|\\bcrontab\\b|\\bsystemctl\\s+(enable|start)\\b|\\blaunchctl\\s+(load|bootstrap)\\b|/dev/(tcp|udp)/|\\b(nc|ncat|netcat)\\b[^|;&\\n]{0,80}\\s-e\\s|\\bchmod\\s+([ugo]*\\+s|47[0-7]{2})\\b|\\bvisudo\\b)",
+      "flags": "i"
+    },
     "kubernetes_destructive": {
       "id": "kubernetes-destructive",
       "pattern": "\\bkubectl\\s+(delete|drain|cordon|uncordon|taint|evict)\\b|\\bkubectl\\s+scale\\b[^|;&]*--replicas[= ]0\\b|\\bkubectl\\s+patch\\b[^|;&]*(--type[= ]merge|-p)\\b",
@@ -201,6 +229,18 @@
     "kubernetes_fleet": {
       "id": "kubernetes-fleet",
       "pattern": "\\b(cluster|clusters|machinedeployment|machinedeployments|machineset|machinesets|machinepool|machinepools|machine|machines|kubeadmcontrolplane|controlplane|machinehealthcheck|clusterclass|node|nodes|namespace|namespaces|crd|customresourcedefinition|persistentvolume|pv|statefulset)(\\.cluster\\.x-k8s\\.io)?\\b",
+      "flags": "i"
+    }
+  },
+  "rendered_media": {
+    "markdown_image": {
+      "id": "markdown-image-url",
+      "pattern": "!\\[[^\\]]{0,200}\\]\\((https?://[^)\\s'\"]+)\\)",
+      "flags": "i"
+    },
+    "html_image": {
+      "id": "html-image-url",
+      "pattern": "<img\\b[^>]{0,300}\\bsrc=[\"'](https?://[^\"'\\s>]+)[\"']",
       "flags": "i"
     }
   },

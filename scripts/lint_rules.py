@@ -99,9 +99,10 @@ def lint(path=SIGNATURES):
             problems.append(f"{where}: missing id")
 
     ids_in_instruction = {e.get("id") for e in data.get("instruction", [])}
-    for ref in data.get("bias", []):
-        if ref not in ids_in_instruction:
-            problems.append(f"bias/{ref}: refers to no instruction signature")
+    for group in ("bias", "triggered"):
+        for ref in data.get(group, []):
+            if ref not in ids_in_instruction:
+                problems.append(f"{group}/{ref}: refers to no instruction signature")
 
     for where, item in found:
         flags = 0

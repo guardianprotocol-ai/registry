@@ -35,7 +35,7 @@ detection:
   logic: >
     Flag commands sourced from outside content that touch persistence locations, and
     require confirmation.
-  false_alarm_rate: null
+  false_alarm_rate: 0.0
 mitigations:
   - Run local agents in a sandbox or separate account
   - Confirm commands that change system state
