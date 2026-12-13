@@ -14,6 +14,12 @@ git clone https://github.com/guardianprotocol-ai/registry
 cd registry && ./guardian
 ```
 
+**How did a 30-day return window become 90 days?** The same tool gives the same
+wrong answer in two cases. Only one has a changed source record.
+[Run the offline tool integrity lab](lab/tool_integrity/)
+to see where the evidence diverges across MITRE ATLAS AML.T0099, AML.T0110 and
+AML.T0115.002. It takes one command and no agent or API key.
+
 If you know security tooling: **Atomic Red Team and Sigma for AI agents, mapped to ATLAS.** [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) publishes runnable tests mapped to MITRE ATT&CK; [Sigma](https://github.com/SigmaHQ/sigma) publishes open detection rules mapped to it. Nobody had built either one for agents.
 
 ## Why the sharing matters most
