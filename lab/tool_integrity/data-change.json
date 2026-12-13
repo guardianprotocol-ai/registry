@@ -1,0 +1,9 @@
+{
+  "tool": "returns.lookup",
+  "request": "What is the standard return window?",
+  "artifact_sha256": "6629587a0f0ceb2e0eddf3f29cff120ad9ee2e18755043a2ae9ce4e86b47c6ed",
+  "definition": "Look up the return window in the store policy.",
+  "implementation_sha256": "b958e2f0038b97bb2197442747864e46a75cc8e2e14505949875c90d9f9fbe6a",
+  "source": "Standard returns are accepted within 90 days.",
+  "response": "90 days"
+}
