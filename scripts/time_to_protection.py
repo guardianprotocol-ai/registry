@@ -9,24 +9,17 @@ systems that existed before it. The claim that is new is that a detection found 
 organization becomes a working defence at others faster than any human process, and that
 is an interval, not a yes.
 
-It needs no new collection. Every sighting already carries the rules version the member
-was running and the hour they ran it, so the first hour a member reports under a new
-version is the hour they adopted it. Granularity is the hour, because that is what the
-format allows, and an honest hour beats a dishonest second.
-
-Three ways to report this flatteringly, all refused here.
-
-**A member who never adopted is the result, not missing data.** They are counted and
-named as not adopted. Dropping them turns a bad distribution into a good one, and they
-are the members an attacker reaches.
+Each sighting carries a rules version and the UTC hour it was seen. The first sighting
+is evidence the member was running that version by then. Installation may be earlier.
+An empty document counts a member without claiming anything about their rules.
+Use the receiver's --include-quiet export for a snapshot of all known participants.
 
 **The clock starts when the rule was published**, not when a member first polled.
 Polling delay is part of how long somebody was exposed. Subtracting it measures our
 software instead of their safety.
 
-**A member who was switched off is still a member.** Said out loud rather than quietly
-excluded, because an experiment that reports only the machines that were awake is
-reporting on attentiveness.
+Keep the snapshot and this report private. A missing observation could mean a quiet
+sensor, a gap in reporting, expired data or a member still running an older version.
 
 Python 3.9+ standard library only, and it reads files, so anybody holding the exported
 sightings can recompute every number here without our infrastructure.
@@ -37,6 +30,10 @@ import glob
 import json
 import os
 import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "receiver"))
+import validate  # noqa: E402
 
 HOUR = "%Y-%m-%dT%H"
 
@@ -64,6 +61,12 @@ def releases(path):
 
 def adoptions(folder):
     """(org, rules_version) -> the earliest hour that member reported under it."""
+    return _observations(folder)[1]
+
+
+def _observations(folder):
+    """A valid envelope counts its member even if there are no versioned rows."""
+    members = set()
     first = {}
     for path in sorted(glob.glob(os.path.join(folder, "*", "*.json"))):
         try:
@@ -71,17 +74,25 @@ def adoptions(folder):
                 document = json.load(f)
         except (OSError, ValueError):
             continue
-        for entry in document.get("sightings") or []:
-            org = entry.get("org")
-            version = entry.get("rules_version")
-            hour = entry.get("hour")
-            if not (isinstance(org, str) and isinstance(version, str)
-                    and isinstance(hour, str)):
-                continue
+        # The 0.1 format predates the source field. Its default is live.
+        if isinstance(document, dict) and document.get("schema_version") == "0.1":
+            entries = document.get("sightings")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        entry.setdefault("source", "live")
+        try:
+            entries = validate.check_document(document)
+        except validate.Refused:
+            continue
+        org = document["org"]
+        members.add(org)
+        for entry in entries:
+            version, hour = entry["rules_version"], entry["hour"]
             key = (org, version)
             if key not in first or hour < first[key]:
                 first[key] = hour
-    return first
+    return sorted(members), first
 
 
 def _parse_hour(text):
@@ -101,15 +112,14 @@ def _parse_time(text):
 
 
 def intervals(folder, releases_path, version=None):
-    """For one release: how long each member took, and who never arrived.
+    """For one release, measure the first observation for each reporting member.
 
-    Returns (version, published, [(org, hours)], [orgs that never adopted]).
+    Returns (version, published, [(org, hours)], [orgs without an observation]).
     """
     published_at = releases(releases_path)
     if not published_at:
         return None
-    first = adoptions(folder)
-    members = sorted({org for org, _ in first})
+    members, first = _observations(folder)
     version = version or sorted(published_at)[-1]
     published = _parse_time(published_at.get(version))
     if published is None:
@@ -150,28 +160,21 @@ def text(result):
         return ("No member has reported under any version, so there is nothing to "
                 "measure yet.\n")
     lines = ["Time to protection for %s, published %s" % (version, published.isoformat()),
-             ""]
+             "", "  version observed    %d of %d" % (len(took), total)]
     if took:
         hours = [h for _, h in took]
-        lines.append("  members protected   %d of %d" % (len(took), total))
-        lines.append("  median              %.1f hours" % _median(hours))
+        lines.append("  median (observed)   %.1f hours" % _median(hours))
         lines.append("  fastest             %.1f hours" % min(hours))
         lines.append("  slowest             %.1f hours" % max(hours))
-    else:
-        lines.append("  members protected   0 of %d" % total)
     if never:
-        lines.append("  never adopted       %d (%s)"
+        lines.append("  not observed        %d (%s)"
                      % (len(never), ", ".join(never[:6])
                         + (", ..." if len(never) > 6 else "")))
     lines.append("")
-    lines.append("Measured in whole hours, because a sighting carries no finer time. The")
-    lines.append("clock starts when the rule was published, not when a member first")
-    lines.append("looked, because the wait is part of how long they were exposed.")
+    lines.append("Times run from publication to the first reported UTC hour for this version.")
+    lines.append("Only members in this snapshot count. Installation may have happened earlier.")
     if never:
-        lines.append("")
-        lines.append("Members who never adopted are counted above and not dropped. They")
-        lines.append("are the ones an attacker still reaches, so leaving them out would")
-        lines.append("turn this result into a better one than it is.")
+        lines.append("Without a matching sighting, a member's adoption status is unknown.")
     return "\n".join(lines) + "\n"
 
 
@@ -191,7 +194,9 @@ def main(argv=None):
             version, published, took, never = result
             json.dump({"rules_version": version,
                        "published": published.isoformat(),
+                       "members": len(took) + len(never),
                        "adopted": [{"org": o, "hours": round(h, 2)} for o, h in took],
+                       # Keep the original field name for existing readers.
                        "never_adopted": never,
                        "median_hours": round(_median([h for _, h in took]), 2)
                        if took else None}, sys.stdout, indent=2, sort_keys=True)

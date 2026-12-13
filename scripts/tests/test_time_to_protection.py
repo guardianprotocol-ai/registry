@@ -8,6 +8,8 @@ So these tests are mostly about the three ways to report an interval flatteringl
 
 Run from the repository root:  python3 scripts/tests/test_time_to_protection.py
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -45,6 +47,78 @@ def build(members, published="2026-10-27T09:00:00+00:00", version="r2026.10.27")
 def measure(root, version=None):
     return ttp.intervals(os.path.join(root, "sightings"),
                          os.path.join(root, "releases.jsonl"), version)
+
+
+def save(root, org, document, filename="quiet.json"):
+    folder = os.path.join(root, "sightings", org)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, filename), "w", encoding="utf-8") as f:
+        json.dump(document, f)
+
+
+def report(root):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        ttp.main([os.path.join(root, "sightings"),
+                  os.path.join(root, "releases.jsonl"), "--json"])
+    return json.loads(out.getvalue())
+
+
+def test_quiet_members_count_once_without_inventing_an_adoption_time():
+    root = build([("quick", "r2026.10.27", "2026-10-27T11"),
+                  ("stale", "r2026.10.26", "2026-10-27T12")])
+    try:
+        for org in ("quiet", "quick", "stale"):
+            for version in ("0.1", "0.2"):
+                save(root, org, {"schema_version": version, "org": org, "sightings": []},
+                     version + ".json")
+        result = measure(root)
+        out = ttp.text(result)
+        check("one of three, even with repeated empty reports",
+              "1 of 3" in out and result[3] == ["quiet", "stale"], out)
+        check("missing evidence is not proof that the member never adopted",
+              "not observed" in out and "never adopted" not in out, out)
+        data = report(root)
+        check("the JSON denominator includes quiet members", data.get("members") == 3, data)
+        check("existing JSON fields still describe the same observations",
+              data["adopted"] == [{"org": "quick", "hours": 2.0}]
+              and data["never_adopted"] == ["quiet", "stale"]
+              and data["median_hours"] == 2.0, data)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_only_empty_reports_is_different_from_no_network():
+    root = build([])
+    try:
+        save(root, "quiet", {"schema_version": "0.2", "org": "quiet", "sightings": []})
+        out = ttp.text(measure(root))
+        check("no observed version in a known population", "0 of 1" in out, out)
+        data = report(root)
+        check("no invented median", data["median_hours"] is None
+              and data["never_adopted"] == ["quiet"], data)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_only_valid_envelopes_contribute_members():
+    root = build([("older", "r2026.10.27", "2026-10-27T10")])
+    try:
+        with open(os.path.join(root, "sightings", "older", "s.json"), encoding="utf-8") as f:
+            legacy = json.load(f)
+        legacy["schema_version"] = "0.1"
+        del legacy["sightings"][0]["source"]
+        save(root, "older", legacy, "s.json")
+        empty = {"schema_version": "0.2", "org": "bad-id", "sightings": []}
+        for i, doc in enumerate([{}, [], dict(empty, extra=True), dict(empty, org="../"),
+                                 dict(empty, schema_version="9.0"), dict(empty, sightings=None),
+                                 dict(empty, sightings=[None]), dict(legacy, org="another")]):
+            save(root, "bad-id", doc, "%d.json" % i)
+        _, _, took, absent = measure(root)
+        check("version 0.1 works without source, malformed documents do not count",
+              took == [("older", 1.0)] and not absent, (took, absent))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_the_interval_is_measured_from_publication():
