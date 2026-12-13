@@ -169,10 +169,11 @@ removed from the report; they are never read.
 
 ## What this measures
 
-A detection found at one organization becoming a working defence at another, and how long
-that took. `scripts/time_to_protection.py` reports the distribution: how many members
-adopted, the median, and how many never did, because a member who never adopted is the
-result rather than missing data.
+How soon does a published rule show up at other organizations? The
+[time to protection report](scripts/time_to_protection.py) measures the interval from
+publication to the first hour each member reported the new version. The median covers
+only observed members. [Include quiet members in the snapshot](receiver/README.md#measuring-rule-adoption)
+to count everyone known to the receiver, even if they reported no detections.
 
 A sensor that has been removed or killed stops reporting, and a sign of life goes once a
 day whether or not there is anything to report. So absence is visible to the network. A

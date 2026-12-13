@@ -389,6 +389,51 @@ def test_quiet_is_not_the_same_as_gone():
           "stopped reporting" not in text, text[:300])
 
 
+def test_including_quiet_members_reads_only_the_roster_and_keeps_sightings():
+    from unittest.mock import Mock
+    import export
+
+    client = Mock()
+    sightings = Mock()
+    participants = Mock()
+    client.collection.side_effect = {"sightings": sightings, "members": participants}.__getitem__
+    row = Mock()
+    row.to_dict.return_value = entry()
+    sightings.stream.return_value = [row]
+    participants.select.return_value.stream.return_value = [Mock(id="quiet"), Mock(id="a-lab")]
+    check("the normal export still reads only sightings",
+          export.read_all(client) == {"a-lab": [entry()]} and client.collection.call_count == 1)
+
+    rows = export.read_all(client, participants="members")
+    participants.select.assert_called_once_with(["org"])
+    check("a quiet member gets an empty list, existing sightings survive",
+          rows == {"a-lab": [entry()], "quiet": []}, rows)
+    with tempfile.TemporaryDirectory() as folder:
+        check("one file per member", export.write(rows, folder) == 2)
+        with open(os.path.join(folder, "quiet", "sightings.json"), encoding="utf-8") as f:
+            quiet = json.load(f)
+        check("the empty document contains no membership metadata",
+              quiet == doc([], org="quiet") and validate.check_document(quiet) == [], quiet)
+
+
+def test_an_export_with_quiet_members_cannot_reuse_a_stale_snapshot():
+    import contextlib
+    import io
+    import export
+
+    with tempfile.TemporaryDirectory() as folder:
+        export.write({"old-lab": []}, folder)
+        error = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(error):
+                export.main(["--out", folder, "--include-quiet"])
+        except SystemExit as exc:
+            check("reject a stale snapshot before connecting to the store",
+                  exc.code == 2 and "new or empty" in error.getvalue(), error.getvalue())
+        else:
+            check("a stale folder must be refused", False)
+
+
 def test_the_export_carries_only_the_eight_fields():
     """A stored row has more in it than a sighting does.
 

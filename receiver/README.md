@@ -133,6 +133,30 @@ That posts a real sightings document built from an evidence record whose detail 
 canary value, checks the stored file does not contain the value, and checks that a document
 with the value in an extra field is refused and not stored.
 
+## Measuring rule adoption
+
+For a private snapshot that includes members with no retained sightings, use a fresh
+folder and the participant collection for the same receiver. The default export still
+reads only sightings. Set `GUARDIAN_PARTICIPANTS` if the receiver uses a collection
+other than `participants`.
+
+```sh
+python3 receiver/export.py --include-quiet --out trial/new-snapshot
+python3 scripts/time_to_protection.py trial/new-snapshot site/season1/releases.jsonl
+```
+
+The extra read requests only member IDs. An empty report carries the schema version,
+the pseudonym and an empty sightings list. It adds one member to the denominator and
+no time to the median. Repeated reports from one member count once. With one member
+on the new version, one on older rules and one with no rows, the result is 1 of 3.
+
+The snapshot covers the roster at export time. It cannot reconstruct membership at
+an earlier release. Missing evidence may reflect silence, expired rows or an older
+version. In `--json`, `members` is the total and the existing `never_adopted` field
+lists members with no observation of the requested release. Keep both the files
+and the report private. They contain pseudonyms and follow the receiver's retention
+and deletion requirements.
+
 ## Running the tests
 
 ```

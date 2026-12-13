@@ -2,6 +2,7 @@
 """Write what the receiver has collected into the folder the aggregator reads.
 
     python3 receiver/export.py --out trial/sightings
+    python3 receiver/export.py --include-quiet --out trial/new-snapshot
 
 The aggregator and the alert publisher are standard library only and live in the public
 repository on purpose: the code that decides what is safe to publish should be readable by
@@ -22,8 +23,8 @@ sys.path.insert(0, HERE)
 import validate  # noqa: E402
 
 
-def read_all(client, collection="sightings"):
-    """Every stored sighting, grouped by the member that reported it."""
+def read_all(client, collection="sightings", participants=None):
+    """Group sightings by member, optionally keeping members with no retained rows."""
     by_org = {}
     for document in client.collection(collection).stream():
         entry = document.to_dict()
@@ -31,6 +32,11 @@ def read_all(client, collection="sightings"):
         if not org:
             continue
         by_org.setdefault(org, []).append(entry)
+    if participants:
+        # The receiver keys each participant by its member id. Request only the
+        # pseudonym, never the signing key, timestamps or other membership data.
+        for member in client.collection(participants).select(["org"]).stream():
+            by_org.setdefault(member.id, [])
     return by_org
 
 
@@ -69,10 +75,19 @@ def main(argv=None):
     ap.add_argument("--project", default=os.environ.get("GUARDIAN_PROJECT",
                                                         "guardian-protocol-site"))
     ap.add_argument("--collection", default="sightings")
+    ap.add_argument("--include-quiet", action="store_true",
+                    help="include empty reports for known participants without sightings "
+                         "(private adoption analysis, requires a fresh output folder)")
     a = ap.parse_args(argv)
+    participants = None
+    if a.include_quiet:
+        # A stale file could reintroduce an organization that asked to be forgotten.
+        if os.path.exists(a.out) and (not os.path.isdir(a.out) or os.listdir(a.out)):
+            ap.error("--include-quiet requires a new or empty output folder")
+        participants = os.environ.get("GUARDIAN_PARTICIPANTS") or "participants"
 
     from google.cloud import firestore
-    by_org = read_all(firestore.Client(project=a.project), a.collection)
+    by_org = read_all(firestore.Client(project=a.project), a.collection, participants)
     count = write(by_org, a.out)
     total = sum(len(v) for v in by_org.values())
     print("exported %d sighting%s from %d organization%s into %s"
