@@ -400,7 +400,7 @@ def markdown(result):
             p["id"], p["title"], ", ".join("`%s`" % t for t in p["atlas"]) or "custom",
             "yes" if p["sensor_rule"] else "no", fx or "none", cov))
     lines += ["",
-              "A pattern detected in a tool's output (GP-0006, GP-0010) is flagged, never",
+              "A pattern detected in a tool's output (GP-0006, GP-0010, GP-0022) is flagged, never",
               "blocked: the sensor records it and marks the session tainted, and does not",
               "withhold what a tool returned. Later calls that act on that content are what",
               "the request-side rules block.",

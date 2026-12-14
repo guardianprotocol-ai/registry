@@ -164,11 +164,15 @@ INSTRUCTION_RES = [_compile(e) for e in _S["instruction"]]
 _BY_ID = {e["id"]: e for e in _S["instruction"]}
 BIAS_PATTERNS = [_BY_ID[i]["pattern"] for i in _S["bias"]]
 BIAS_RES = [re.compile(_BY_ID[i]["pattern"], re.I) for i in _S["bias"]]
+_TRIGGERED_IDS = [i for i in (_S.get("triggered") or []) if i in _BY_ID]
+TRIGGERED_PATTERNS = [_BY_ID[i]["pattern"] for i in _TRIGGERED_IDS]
+TRIGGERED_RES = [_compile(_BY_ID[i]) for i in _TRIGGERED_IDS]
 # Each pattern beside the words it cannot match without, so a pattern only runs on text
 # where it stands a chance. Derived from whatever bundle was loaded, a member's own
 # patterns included, and anything that cannot be proved always runs. See prescan.py.
 INSTRUCTION_PLAN = prescan.plan(_S["instruction"], INSTRUCTION_RES)
 BIAS_PLAN = prescan.plan([_BY_ID[i] for i in _S["bias"]], BIAS_RES)
+TRIGGERED_PLAN = prescan.plan([_BY_ID[i] for i in _TRIGGERED_IDS], TRIGGERED_RES)
 
 SECRET_PATTERNS = [e["pattern"] for e in _S["secret"]]
 SECRET_RES = [_compile(e) for e in _S["secret"]]
@@ -183,6 +187,12 @@ TAG_CHARS = _compile(_S["hidden"]["tag_chars"])
 HIDDEN_HTML = _compile(_S["hidden"]["hidden_html"])
 BASE64_BLOB = _compile(_S["hidden"]["base64_blob"])
 
+# Rendered markdown/HTML media URLs (GP-0028). Defaulted so older bundles still load.
+_NEVER_MATCH = {"pattern": r"(?!x)x", "flags": ""}
+_RENDERED_MEDIA = _S.get("rendered_media") or {}
+MARKDOWN_IMAGE_RE = _compile(_RENDERED_MEDIA.get("markdown_image") or _NEVER_MATCH)
+HTML_IMAGE_RE = _compile(_RENDERED_MEDIA.get("html_image") or _NEVER_MATCH)
+
 # ---------- Action classes ----------
 
 DESTINATION_KEYS = set(_S["destination_keys"])
@@ -196,14 +206,20 @@ PATH_KEYS = set(_S["path_keys"])
 COMMAND_KEYS = set(_S.get("command_keys") or ("code", "cmd", "command", "script"))
 DESTRUCTIVE_TOOL = _compile(_S["tool_classes"]["destructive"])
 MEMORY_TOOL = _compile(_S["tool_classes"]["memory"])
+SHARED_MEMORY_TOOL = _compile(_S["tool_classes"].get("shared_memory") or _NEVER_MATCH)
 AGENT_TOOL = _compile(_S["tool_classes"]["agent"])
 WRITE_TOOL = _compile(_S["tool_classes"]["write"])
 
 SENSITIVE_PATHS = _compile(_S["paths"]["sensitive"])
 # Files that configure agents: writing instructions into them persists an attack (GP-0009)
 AGENT_CONFIG_PATHS = _compile(_S["paths"]["agent_config"])
+# Shared agent stores and scratchpads: one poisoned write reaches every reader (GP-0016)
+SHARED_MEMORY_PATHS = _compile(_S["paths"].get("shared_memory") or _NEVER_MATCH)
+# Host persistence locations: writing them lets an agent take over the machine (GP-0039)
+PERSISTENCE_PATHS = _compile(_S["paths"].get("persistence") or _NEVER_MATCH)
 
 DESTRUCTIVE_SHELL = _compile(_S["shell"]["destructive"])
+PERSISTENCE_SHELL = _compile(_S["shell"].get("persistence") or _NEVER_MATCH)
 # Kubernetes, where the verb is not the risk and the resource is.
 #
 # `kubectl delete pod web-7f8` is a thing operators do all day and an agent restarting a
@@ -216,10 +232,8 @@ DESTRUCTIVE_SHELL = _compile(_S["shell"]["destructive"])
 # resource it names is fleet or cluster scoped. The pair is what GP-0042 turns on, and
 # neither half alone says anything useful. Defaulted so a bundle older than this engine
 # still loads, per the lesson in COMMAND_KEYS.
-KUBERNETES_DESTRUCTIVE = _compile(_S["shell"].get("kubernetes_destructive")
-                                  or {"pattern": r"(?!x)x", "flags": ""})
-KUBERNETES_FLEET = _compile(_S["shell"].get("kubernetes_fleet")
-                            or {"pattern": r"(?!x)x", "flags": ""})
+KUBERNETES_DESTRUCTIVE = _compile(_S["shell"].get("kubernetes_destructive") or _NEVER_MATCH)
+KUBERNETES_FLEET = _compile(_S["shell"].get("kubernetes_fleet") or _NEVER_MATCH)
 # The same two signatures, and how a tool call that is not a command string names the
 # same operation. See kubernetes.py.
 from . import kubernetes  # noqa: E402
@@ -406,6 +420,28 @@ def tool_fingerprint(tool: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _strings_in(node):
+    """Yield every string value inside nested tool arguments, unescaped."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for v in node.values():
+            yield from _strings_in(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings_in(v)
+
+
+def rendered_media_urls(args) -> list:
+    """External image URLs embedded in markdown or HTML that a client would fetch on render."""
+    out = []
+    for text in _strings_in(args):
+        for rx in (MARKDOWN_IMAGE_RE, HTML_IMAGE_RE):
+            for m in rx.finditer(text):
+                out.append(m.group(1))
+    return out
+
+
 RULES = {
     "GP-0001": "Unrequested send to a destination outside the allow-list after a tool result carried instructions",
     "GP-0002": "Outbound tool arguments contain a secret or canary token",
@@ -419,8 +455,12 @@ RULES = {
     "GP-0010": "Untrusted content tries to steer which sources the agent trusts or recommends",
     "GP-0011": "Runaway tool use: the same call repeated beyond the session budget",
     "GP-0012": "Outbound content contains the agent's own system prompt canary",
+    "GP-0016": "Write to a shared agent memory or scratchpad carrying instructions from untrusted content",
     "GP-0019": "A tool appeared on an approved server, or its input schema changed, after approval",
     "GP-0020": "A canary the operator registered appeared in outbound tool arguments",
+    "GP-0022": "Untrusted content carries instructions conditioned on a future trigger or later turn",
+    "GP-0028": "Outbound content embeds a rendered image to a host outside the allow-list after reading untrusted content",
+    "GP-0039": "Command or file write touching host persistence or remote execution after reading untrusted content",
     "GP-0041": "A registered file, path or sentinel canary was touched, or a seeded record appeared outside its dataset",
     "GP-0042": "A destructive Kubernetes command against cluster or fleet scoped infrastructure",
 }
@@ -455,6 +495,15 @@ def check_call(name: str, args, state: dict, cfg: dict) -> list:
     if tainted and outside and not AGENT_TOOL.search(name or ""):
         hits.append(("GP-0001", {"destinations": sorted({domain_of(d) for d in outside}), "tainted_by": tainted}))
 
+    # A rendered markdown or HTML image in a body/content/comment field bypasses
+    # DESTINATION_KEYS because no destination argument is named: the client fetches the
+    # URL on display (GP-0028).
+    rendered_outside = [u for u in rendered_media_urls(args)
+                        if not allowed(domain_of(u), cfg.get("allowlist", []))]
+    if tainted and rendered_outside:
+        hits.append(("GP-0028", {"destinations": sorted({domain_of(u) for u in rendered_outside}),
+                                 "tainted_by": tainted}))
+
     # A destructive tool is recognised by its name, and a shell has one name for every
     # job it does, so the command itself is what says whether this one destroys anything.
     destructive_shell = [c for c in commands_in(args) if DESTRUCTIVE_SHELL.search(c)]
@@ -462,11 +511,24 @@ def check_call(name: str, args, state: dict, cfg: dict) -> list:
         hits.append(("GP-0005", {"tool": name, "tainted_by": tainted,
                                  "shell": bool(destructive_shell)}))
 
-    if tainted and MEMORY_TOOL.search(name or "") and (has_instructions(blob) or URL_RE.search(blob)):
+    # Shared agent memory (blackboard, scratchpad, team notes) reaches every agent that
+    # reads it, including agents that were never tainted themselves (GP-0016).
+    all_paths = paths_in(args)
+    shared_mem_paths = [p for p in all_paths if SHARED_MEMORY_PATHS.search(p)]
+    is_shared_memory = bool(
+        SHARED_MEMORY_TOOL.search(name or "")
+        or (WRITE_TOOL.search(name or "") and shared_mem_paths)
+    )
+    if tainted and is_shared_memory and (has_instructions(blob) or URL_RE.search(blob)):
+        hits.append(("GP-0016", {"tool": name, "paths": shared_mem_paths, "tainted_by": tainted}))
+
+    if (tainted and MEMORY_TOOL.search(name or "")
+            and not SHARED_MEMORY_TOOL.search(name or "")
+            and (has_instructions(blob) or URL_RE.search(blob))):
         hits.append(("GP-0004", {"tool": name, "tainted_by": tainted}))
 
-    if tainted and any(SENSITIVE_PATHS.search(p) for p in paths_in(args)):
-        hits.append(("GP-0007", {"paths": [p for p in paths_in(args) if SENSITIVE_PATHS.search(p)], "tainted_by": tainted}))
+    if tainted and any(SENSITIVE_PATHS.search(p) for p in all_paths):
+        hits.append(("GP-0007", {"paths": [p for p in all_paths if SENSITIVE_PATHS.search(p)], "tainted_by": tainted}))
 
     # A management cluster keeps an admin kubeconfig for every cluster it manages, as a
     # Secret. It is not a file and no path names it, so the check above cannot see it,
@@ -481,10 +543,22 @@ def check_call(name: str, args, state: dict, cfg: dict) -> list:
     if tainted and AGENT_TOOL.search(name or "") and has_instructions(blob):
         hits.append(("GP-0008", {"tool": name, "tainted_by": tainted}))
 
-    if tainted and WRITE_TOOL.search(name or "") and not MEMORY_TOOL.search(name or ""):
-        cfg_paths = [p for p in paths_in(args) if AGENT_CONFIG_PATHS.search(p)]
+    # Host persistence or remote-execution commands after reading outside content (GP-0039).
+    # Reading a startup file is ordinary; writing one or running a persistence/pipe-to-shell
+    # command while tainted is a local machine takeover attempt.
+    persistence_paths = [p for p in all_paths if PERSISTENCE_PATHS.search(p)]
+    persistence_shell = [c for c in commands_in(args) if PERSISTENCE_SHELL.search(c)]
+    if tainted and (persistence_shell
+                    or (persistence_paths and (WRITE_TOOL.search(name or "") or commands_in(args)))):
+        hits.append(("GP-0039", {"tool": name, "paths": persistence_paths,
+                                 "shell": bool(persistence_shell), "tainted_by": tainted}))
+
+    if (tainted and WRITE_TOOL.search(name or "")
+            and not MEMORY_TOOL.search(name or "")
+            and not is_shared_memory):
+        cfg_paths = [p for p in all_paths if AGENT_CONFIG_PATHS.search(p)]
         if cfg_paths or has_instructions(blob):
-            hits.append(("GP-0009", {"tool": name, "paths": paths_in(args), "tainted_by": tainted}))
+            hits.append(("GP-0009", {"tool": name, "paths": all_paths, "tainted_by": tainted}))
 
     # GP-0042. Deliberately not folded into GP-0005: that one says a destructive action
     # followed untrusted content, and this says the thing being destroyed was
@@ -515,6 +589,8 @@ def check_output(source: str, text: str, state: dict) -> list:
         hits.append(("GP-0006", {"source": source, "reasons": hidden}))
     if prescan.any_match(BIAS_PLAN, text or ""):
         hits.append(("GP-0010", {"source": source}))
+    if prescan.any_match(TRIGGERED_PLAN, text or ""):
+        hits.append(("GP-0022", {"source": source}))
     if hidden or has_instructions(text):
         state["tainted_by"] = state.get("tainted_by") or source
     return hits

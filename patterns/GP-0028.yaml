@@ -36,7 +36,7 @@ detection:
   logic: >
     Inspect model output before rendering. Strip or block links and images to unlisted
     hosts and flag any that carry a canary.
-  false_alarm_rate: null
+  false_alarm_rate: 0.0
 mitigations:
   - Render only allow-listed link and image hosts
   - Sanitize model output before display
