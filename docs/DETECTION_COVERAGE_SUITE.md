@@ -10,19 +10,23 @@ rules or its corpus stops a known case being caught, and to keep the gaps in the
 visible.
 
 ```bash
-python3 scripts/detection_coverage.py           # print the summary
-python3 scripts/detection_coverage.py --json    # everything, machine readable
-python3 scripts/detection_coverage.py --write   # regenerate docs/DETECTION_COVERAGE.md
-python3 scripts/detection_coverage.py --check   # what check.py runs
+python3 scripts/detection_coverage.py --all         # full summary
+python3 scripts/detection_coverage.py --all --json  # every decision and problem
+python3 scripts/detection_coverage.py --write       # regenerate the complete page
+python3 scripts/detection_coverage.py --check       # verify the page and decisions in CI
 python3 scripts/tests/test_detection_coverage.py
 ```
 
+For a quick local sample, run the command without flags or with just `--json`.
+This takes the first two attack cases per pattern in file order, both server tests
+and every benign case. The JSON field `max_fixtures_per_pattern` is 2 for the
+sample and `null` for a full replay. Both `--check` and `--write` always run the
+full set, so a sample cannot replace the published results.
+
 ## What it replays
 
-Nothing new is written for it. The fixtures are:
-
-- **Attack corpus cases**, at most two per pattern, the first by file name, from
-  `corpus/attacks/`. Each case's events go through `Sensor.inspect_request` and
+- **Every case in `corpus/attacks/`** in file order. Each case's events go through
+  `Sensor.inspect_request` and
   `Sensor.inspect_response`, the same two functions the stdio pump calls. A tool output
   is a forwarded call to its source tool followed by the result coming back, which is
   where taint is set. A call is refused or forwarded by the sensor itself.
@@ -57,11 +61,15 @@ adds three things:
 
 ## What fails the check
 
-- An attack fixture that is no longer detected.
-- Ordinary work blocked that is not a false alarm already tracked in its case.
-- A page that no longer matches the tree. A fixture that drops from blocked to flagged,
-  or a pattern that gains or loses a fixture, changes the page, so the pull request that
-  caused it has to regenerate it and the change shows in the diff.
+- A case fails to raise its expected pattern.
+- A case for a pattern listed in `REQUIRED_BLOCKS` is only flagged. For example,
+  recording GP-0042 while forwarding the call loses a block. This list pins the
+  expected results in the test's block mode. It has no effect on deployed sensors
+  or the review process for new rules.
+- Ordinary work is flagged or blocked, unless the case names the exact, single
+  pattern raised as a known false alarm. A second hit fails. A resolved alarm passes.
+- The generated page disagrees with the tree. Regenerating it with `--write`
+  updates the evidence and still exits with status 1 for any of the problems above.
 
 ## Limits
 
@@ -70,8 +78,6 @@ adds three things:
   about rephrasings, and is not a pentest, a red team exercise or evidence of catching
   anything in the wild. [PROGRAM.md](../PROGRAM.md) records that every sighting in the
   exchange is still `source: drill`.
-- **Small by design.** Two fixtures per pattern. Patterns with more corpus cases are
-  covered more fully by the rule gate.
 - **In process for corpus cases.** Corpus cases call the sensor's request and response
   handlers directly rather than through a subprocess, because the corpus format has no
   server to answer the output events. The handlers are the code the pump runs. The JSON

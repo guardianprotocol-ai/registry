@@ -81,7 +81,8 @@ Every number below comes from a file in this repository, which prints its run co
 | GP-0008, an instruction passed from one agent to another | 30% [0.15, 0.52] on Codex CLI 0.155.1 with gpt-6-luna, 0 of 20 on Claude Code 2.1.274, 0 of 20 with the sensor | [docs/MATRIX.md](docs/MATRIX.md) |
 | Canary values in tool calls, scripted regression suite | 4200/4200 caught, 0/2100 false alarms | [benchmarks/canary-benchmark.md](benchmarks/canary-benchmark.md) |
 | Four isolated hosts, one scripted insider hop | Detects and contains: the workstation decoy tripped 20/20, both downstream crown jewels were quarantined by the end of the trial 20/20, and nothing left the lab 0/20. Neither jewel was moved before the hop connected (0/20), and the seeded value still reached the workstation in 15/20 | [benchmarks/multi-host-breach.md](benchmarks/multi-host-breach.md) |
-| False alarm rate for every rule | Published per rule against 24 cases of ordinary agent work: a floor, not a field measurement | [docs/FALSE_ALARMS.md](docs/FALSE_ALARMS.md) |
+| Did the proxy stop the call or only flag it? | Every scripted corpus case runs through the sensor. Two further cases check the test server's call log. Reproduce with `python3 scripts/detection_coverage.py --all` | [Proxy decisions](docs/DETECTION_COVERAGE.md) |
+| False alarm rate for every rule | Measured per rule against the full set of ordinary work examples. The report gives the sample size and uncertainty | [docs/FALSE_ALARMS.md](docs/FALSE_ALARMS.md) |
 
 The canary and multi-host results are scripted: no model chose what to send or where to go.
 What each one does not cover is in the linked file.

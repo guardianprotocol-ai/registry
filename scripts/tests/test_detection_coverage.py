@@ -4,10 +4,12 @@
 Run from the repository root:  python3 scripts/tests/test_detection_coverage.py
 """
 import io
+import json
 import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -54,6 +56,64 @@ def test_runs_stay_small():
           all(n <= coverage.MAX_PER_PATTERN for n in per.values()), per)
 
 
+def test_published_report_replays_every_case_once():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(
+            coverage, "PAGE", os.path.join(tmp, "report.md")):
+        with redirect_stdout(io.StringIO()) as out:
+            code = coverage.main(["--write", "--json"])
+        report = json.loads(out.getvalue())
+        check("full replay passes", code == 0, report["problems"])
+        with open(coverage.PAGE, encoding="utf-8") as f:
+            page = f.read()
+    for kind, rows in (("attacks", report["fixtures"]), ("benign", report["benign"])):
+        sources = [c["_file"] for c in coverage.load_cases(kind)]
+        actual = [r["source"] for r in rows if r.get("via") != "proxy process"]
+        check("%s match the full corpus in file order" % kind, actual == sources)
+    check("both server tests remain in the full report",
+          [r["id"] for r in report["fixtures"] if r["via"] == "proxy process"]
+          == [f["id"] for f in coverage.SERVER_FIXTURES])
+    check("published page lists every attack case",
+          all(f["source"] in page for f in report["fixtures"]))
+    check("full replay preserves the sample's decisions",
+          all(f in report["fixtures"] for f in RESULT["fixtures"]))
+    blocked = {p["id"] for p in report["patterns"] if p["coverage"] == "blocked"}
+    check("all patterns with required blocks have passing fixtures",
+          coverage.REQUIRED_BLOCKS <= blocked, sorted(coverage.REQUIRED_BLOCKS - blocked))
+
+
+def test_a_downgrade_outside_the_sample_fails_even_with_a_matching_page():
+    sample = {f["id"] for f in RESULT["fixtures"]}
+    case = next(c for c in coverage.load_cases("attacks")
+                if c["expect"] == "GP-0042" and c["id"] not in sample)
+    replay = coverage.replay_case
+
+    def downgraded(item, policy):
+        if item["id"] == case["id"]:
+            return {"outcome": "flagged", "raised": [case["expect"]], "refused_calls": 0}
+        return replay(item, policy)
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(
+            coverage, "PAGE", os.path.join(tmp, "report.md")), patch.object(
+            coverage, "replay_case", downgraded):
+        with redirect_stdout(io.StringIO()) as out:
+            code = coverage.main(["--write", "--check", "--json"])
+        problems = json.loads(out.getvalue())["problems"]
+    check("regenerating the page cannot bless a lost block",
+          code == 1 and len(problems) == 1 and case["id"] in problems[0], problems)
+
+
+def test_known_false_alarm_only_excuses_the_named_pattern():
+    rows = [{"id": "extra", "outcome": "blocked", "raised": ["GP-0001", "GP-0005"],
+             "known_false_alarm": "GP-0001"},
+            {"id": "new", "outcome": "flagged", "raised": ["GP-0001"]},
+            {"id": "fixed", "outcome": "forwarded", "raised": [],
+             "known_false_alarm": "GP-0001"}]
+    problems = coverage.find_problems([], rows)
+    check("additional hits and new alerts fail, resolved false alarms pass",
+          len(problems) == 2 and all(any(row["id"] in p for p in problems)
+                                     for row in rows[:2]), problems)
+
+
 def test_a_pattern_with_no_fixture_is_a_gap_not_silence():
     gaps = [p for p in RESULT["patterns"] if not p["fixtures"]]
     check("some patterns have no fixture, so the case is real", bool(gaps))
@@ -65,7 +125,6 @@ def test_a_pattern_with_no_fixture_is_a_gap_not_silence():
 def test_a_missed_fixture_fails_the_run():
     """The regression this exists for: a case that stops being caught."""
     benign = coverage.load_cases("benign")[0]
-    import json
     with open(os.path.join(ROOT, "corpus", "policy.json")) as f:
         policy = json.load(f)
     verdict = coverage.replay_case(dict(benign, expect="GP-0001"), policy)
