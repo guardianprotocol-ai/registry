@@ -48,7 +48,7 @@ import os
 import tempfile
 import time
 
-from . import home
+from . import approvals, home
 
 SCHEMA_VERSION = 1
 # A token larger than this is not a token anybody issued for this.
@@ -364,6 +364,79 @@ def _read_text(path, what):
         raise Denied("no %s presented" % what)
 
 
+def _task_window(claims):
+    if not all(isinstance(claims.get(k), str) and claims[k].strip()
+               for k in ("iss", "sub", "aud", "jti")):
+        raise ValueError("a task needs an issuer, subject, single audience and job ID")
+    start, end = claims.get("iat"), claims.get("exp")
+    valid_from = claims.get("nbf", start)
+    if (any(type(t) is not int for t in (start, valid_from, end))
+            or not 0 < end - start <= 600 or valid_from >= end):
+        raise ValueError("a task needs integer timestamps and a lifetime of at most ten minutes")
+    return max(start, valid_from), end
+
+
+def _task_mac(secret, claims):
+    # Separate purpose: copying fields through an ordinary identity issuer is insufficient.
+    data = json.dumps(claims, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hmac.new(_key_bytes(secret), b"guardian-task-v1\0" + data.encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def encode_task_token(claims, secret, *, host_secret, owner, agent, request=None):
+    """Trusted dispatcher only. Bind the original structured user action before launch."""
+    if request is None:
+        return encode_hs256(claims, secret)
+    _task_window(claims)
+    if len(_key_bytes(host_secret)) < MIN_SECRET_BYTES or _key_bytes(host_secret) == _key_bytes(secret):
+        raise ValueError("use a separate host key for task intent")
+    if (not isinstance(request, dict) or set(request) != {"name", "args"}
+            or not approvals.request_pattern(request["args"])
+            or not isinstance(owner, str) or not owner.strip()
+            or "guardian_task" in claims or "guardian_proof" in claims):
+        raise ValueError("expected one original user action and an authenticated owner")
+    subject = hashlib.sha256(owner.encode()).hexdigest()
+    action = approvals.fingerprint(subject, agent, claims["aud"], request["name"],
+                                   request["args"], user_requests=True)
+    signed = dict(claims, guardian_task={"agent": agent, "owner": subject, "action": action})
+    return encode_hs256(dict(signed, guardian_proof=_task_mac(host_secret, signed)), secret)
+
+
+class _LaunchTask:
+    """Captured once, before any tool traffic. No task can be added by a token refresh."""
+
+    def __init__(self, gate):
+        token = _read_text(gate.cfg.get("token_path"), "token")
+        issuers = gate._issuers()
+        claims = verify_token(token, issuers, gate.cfg.get("audience"), gate.clock(), 0)
+        proof = claims.pop("guardian_proof")
+        self.start, self.end = _task_window(claims)
+        host_key = _read_secret(gate.cfg["posture"]["secret_path"], "posture")
+        if host_key in issuers.values() or not hmac.compare_digest(proof, _task_mac(host_key, claims)):
+            raise Denied("invalid task proof")
+        self.host_key_hash = hashlib.sha256(host_key).digest()
+        self.token_hash = hashlib.sha256(token.encode()).digest()
+        self.binding = claims["guardian_task"]
+        self.audience = claims["aud"]
+        scope = [claims[k] for k in ("iss", "sub", "aud", "jti")]
+        self.job = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+        self.path = os.path.join(os.path.dirname(os.path.realpath(gate.cfg["directory_path"])),
+                                 "guardian-task-uses.sqlite3")
+
+    def consume(self, msg, hits, clock):
+        pattern = approvals.exact_request(msg)
+        if not pattern:
+            return False
+        params = msg["params"]
+        actual = approvals.fingerprint(self.binding["owner"], self.binding["agent"], self.audience,
+                                       params["name"], params["arguments"], user_requests=True)
+        if not hmac.compare_digest(self.binding["action"], actual):
+            return False
+        # Even a clean call or an independent block spends the one exact action.
+        return (approvals.spend_task(self.path, self.job, self.start, self.end, clock)
+                and hits == [pattern])
+
+
 class Gate:
     """Decides whether one tools/call may be forwarded. Built from `agent_access`.
 
@@ -393,6 +466,11 @@ class Gate:
                             "agent": rules.AGENT_TOOL,
                             "write": rules.WRITE_TOOL}
         self.sensitive_res = [tool_classes[c] for c in classes]
+        try:
+            self.task = _LaunchTask(self)
+        except (Denied, KeyError, ValueError, TypeError, OSError, OverflowError):
+            # Ordinary access still runs on every call, even without launch context.
+            self.task = None
 
     def is_sensitive(self, tool):
         tool = tool if isinstance(tool, str) else ""
@@ -424,16 +502,30 @@ class Gate:
             record["agent"] = agent_id
             if entry.get("active") is not True:
                 raise Denied("agent deprovisioned")
-            if self.is_sensitive(tool):
-                record["sensitive"] = True
-                posture = self.cfg.get("posture") or {}
-                if not posture:
-                    raise Denied("sensitive tool and no posture policy configured")
-                document = _read_text(posture.get("attestation_path"), "attestation")
-                verify_attestation(
-                    document, _read_secret(posture.get("secret_path"), "posture"), now,
-                    posture.get("max_age_seconds", DEFAULT_POSTURE_MAX_AGE_SECONDS),
-                    self.leeway, posture.get("host"))
+            record["sensitive"] = self.is_sensitive(tool)
+            if record["sensitive"] or self.task:
+                try:
+                    posture = self.cfg.get("posture") or {}
+                    if not posture:
+                        raise Denied("sensitive tool and no posture policy configured")
+                    document = _read_text(posture.get("attestation_path"), "attestation")
+                    host_key = _read_secret(posture.get("secret_path"), "posture")
+                    verify_attestation(
+                        document, host_key, now,
+                        posture.get("max_age_seconds", DEFAULT_POSTURE_MAX_AGE_SECONDS),
+                        self.leeway, posture.get("host"))
+                    if self.task and self.task.host_key_hash != hashlib.sha256(host_key).digest():
+                        self.task = None
+                except Denied:
+                    self.task = None
+                    if record["sensitive"]:
+                        raise
+            if self.task:
+                if (agent_id == self.task.binding["agent"] and self.task.start <= now < self.task.end
+                        and self.task.token_hash == hashlib.sha256(token.encode()).digest()):
+                    record["task_job"] = self.task.job
+                else:
+                    self.task = None
             record["decision"] = "allowed"
         except Denied as e:
             record["decision"] = "denied"
@@ -441,6 +533,8 @@ class Gate:
         except Exception as e:  # fail closed
             record["decision"] = "denied"
             record["reason"] = "access check fault: %s" % e.__class__.__name__
+        if record["decision"] != "allowed":
+            self.task = None
         return record["decision"] == "allowed", record
 
     def log(self, record):

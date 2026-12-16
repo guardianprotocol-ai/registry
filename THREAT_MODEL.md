@@ -70,6 +70,21 @@ worth having, however much easier it is to adopt.
 
 Sensors, hooks and the scanner run on the user's own machines with a local copy of the rules. They never need a live connection to work. GitHub holds the source and is where review happens. Packages and rule bundles are pulled down as updates, never fetched live per request. There is no central server whose loss turns protection off.
 
+### Task intent at the MCP proxy
+
+The trusted local dispatcher can bind one authenticated owner's exact structured
+action to an agent, audience and short-lived job at launch. The proxy requires both
+a valid issuer signature and a separate host proof. A tool call, project file,
+ordinary bearer token or late refresh cannot establish intent. Keep host keys,
+tokens, the agent directory and the durable local usage ledger outside the agent's
+reach. Reusing a job on independent ledgers defeats single-use enforcement.
+
+Only an exact first use can resolve a lone GP-0001 or GP-0005 match. Every other
+detection remains in force. The host must isolate the backend and workspace and
+control what an exact URL or command resolves to. Compromise of the dispatcher
+or rewriting that environment breaks this assumption. See
+[automatic task intent](docs/AGENT_ACCESS.md#automatic-task-intent).
+
 ## Threats and defenses
 
 | Threat | Defense | Status |

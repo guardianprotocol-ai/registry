@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import stat
 import time
 import uuid
 import os
@@ -87,6 +88,25 @@ class ApprovalStore:
         return updated == 1
 
 
+def request_pattern(args):
+    """Only two context-dependent rules accept an exact original request."""
+    if not isinstance(args, dict) or len(args) != 1:
+        return None
+    key, value = next(iter(args.items()))
+    if isinstance(value, str) and value:
+        return {'url': 'GP-0001', 'command': 'GP-0005'}.get(key)
+    return None
+
+
+def exact_request(msg):
+    # Extra fields could affect execution without being bound to the grant.
+    if (set(msg) != {'jsonrpc', 'id', 'method', 'params'} or msg['jsonrpc'] != '2.0' or
+            type(msg['id']) not in (str, int) or msg['method'] != 'tools/call' or
+            not isinstance(msg['params'], dict) or set(msg['params']) != {'name', 'arguments'}):
+        return None
+    return request_pattern(msg['params']['arguments'])
+
+
 def confirmed_request(policy, msg, hits):
     """Only a host grant can establish who requested this exact, single action."""
     if (not isinstance(policy, dict) or
@@ -94,18 +114,10 @@ def confirmed_request(policy, msg, hits):
             not all(isinstance(value, str) and value for value in policy.values()) or
             not os.path.isabs(policy['database'])):
         return False
-    # Extra fields could affect execution without being bound to the grant.
-    if (set(msg) != {'jsonrpc', 'id', 'method', 'params'} or msg['jsonrpc'] != '2.0' or
-            type(msg['id']) not in (str, int) or msg['method'] != 'tools/call' or
-            set(msg['params']) != {'name', 'arguments'}):
+    pattern = exact_request(msg)
+    if not pattern:
         return False
     args = msg['params']['arguments']
-    if not isinstance(args, dict) or len(args) != 1:
-        return False
-    key, value = next(iter(args.items()))
-    pattern = {'url': 'GP-0001', 'command': 'GP-0005'}.get(key)
-    if not pattern or not isinstance(value, str) or not value:
-        return False
     try:
         # Consume on first exact use even if clean, or blocked for another reason.
         spent = ApprovalStore(policy['database'], user_requests=True).consume(
@@ -114,3 +126,26 @@ def confirmed_request(policy, msg, hits):
     except (OSError, ValueError, sqlite3.Error):
         return False
     return spent and hits == [pattern]
+
+
+def spend_task(path, job, earliest, expires, clock):
+    """One receipt per host job, shared by all local processes and restarts."""
+    try:
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            mode = os.lstat(path).st_mode
+            if not stat.S_ISREG(mode) or mode & 0o077:
+                return False
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            now = clock()
+            if not earliest <= now < expires:
+                return False
+            db.execute('CREATE TABLE IF NOT EXISTS task_uses '
+                       '(job TEXT PRIMARY KEY, consumed REAL NOT NULL)')
+            spent = db.execute('INSERT OR IGNORE INTO task_uses VALUES (?, ?)',
+                               (job, now)).rowcount
+        return spent == 1
+    except (OSError, ValueError, sqlite3.Error):
+        return False

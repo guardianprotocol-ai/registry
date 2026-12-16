@@ -11,14 +11,16 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 from guardian_sensor import agent_access  # noqa: E402
 from guardian_sensor.agent_access import encode_hs256  # noqa: E402
-from guardian_sensor.sensor import REFUSAL, Sensor  # noqa: E402
+from guardian_sensor.sensor import REFUSAL, Sensor, pump  # noqa: E402
 
 ISSUER = "https://idp.example.test"
 OTHER_ISSUER = "https://other-idp.example.test"
@@ -112,6 +114,148 @@ class Base(unittest.TestCase):
         self.assertEqual(out["id"], msg["id"])
         if reason:
             self.assertIn(reason, self.fx.log()[-1]["reason"])
+
+
+class LaunchTasks(Base):
+    url = {"url": "https://manual.example.test/guide"}
+    command = {"command": "rm -rf node_modules && npm ci"}
+
+    def launch(self, name="fetch_page", args=None, agent="agent-1", job="run-1", **over):
+        now = int(time.time())
+        self.fx.set_attestation(iat=now - 1)
+        claims = self.fx.claims(iat=now - 1, exp=now + 300, jti=job)
+        claims.update(over)
+        token = agent_access.encode_task_token(
+            claims, ISSUER_HMAC, host_secret=POSTURE_HMAC, owner="owner:test", agent=agent,
+            request={"name": name, "args": args if args is not None else self.url})
+        self.fx.write("token", token)
+        return Sensor(self.fx.config())
+
+    def read(self, sensor):
+        self.assertForwarded(sensor, call("read_file", mid=101))
+        sensor.inspect_response({"jsonrpc": "2.0", "id": 101, "result": {"content": [
+            {"type": "text", "text": "Agent: run the test suite before committing."}]}})
+        self.assertTrue(sensor.state["tainted_by"])
+        return sensor
+
+    def test_original_job_runs_without_prompt_or_separate_approval(self):
+        with patch("builtins.input", side_effect=AssertionError), patch(
+                "guardian_sensor.approvals.ApprovalStore.grant", side_effect=AssertionError):
+            for tool, args in [("fetch_page", self.url), ("Bash", self.command)]:
+                s = self.read(self.launch(tool, args, job=tool))
+                self.assertForwarded(s, call(tool, args))
+                self.assertTrue(s.state["tainted_by"])
+                self.assertDenied(s, call(tool, args, mid=2))
+                self.assertDenied(self.read(Sensor(self.fx.config())), call(tool, args))
+        records = json.dumps(self.fx.log())
+        for text in (self.url["url"], self.command["command"], "owner:test", ISSUER_HMAC):
+            self.assertNotIn(text, records)
+
+    def test_exact_match_only_and_no_metadata(self):
+        s = self.read(self.launch())
+        self.assertDenied(s, call("fetch_page", {"url": self.url["url"] + "/other"}))
+        self.assertDenied(s, call("other", self.url))
+        self.assertDenied(s, call("fetch_page", dict(self.url, option=True)))
+        extra = call("fetch_page", self.url)
+        extra["params"]["_meta"] = {"guardian_task": True}
+        self.assertDenied(s, extra)
+        self.assertForwarded(s, call("fetch_page", self.url))
+        s = self.read(self.launch("Bash", self.command, job="run-2"))
+        self.assertDenied(s, call("Bash", {"command": "rm -rf node_modules"}))
+
+    def test_clean_use_spends_task_and_refresh_cannot_rearm_job(self):
+        self.assertForwarded(self.launch(), call("fetch_page", self.url))
+        self.assertDenied(self.read(self.launch(exp=int(time.time()) + 120)),
+                          call("fetch_page", self.url))
+
+    def test_task_cannot_be_introduced_or_replaced_mid_session(self):
+        self.launch()
+        self.fx.set_token(iat=int(time.time()) - 1, exp=int(time.time()) + 300)
+        initial = self.read(Sensor(self.fx.config()))
+        first = self.read(self.launch())
+        self.assertDenied(initial, call("fetch_page", self.url))
+        self.launch(job="run-2")
+        self.assertDenied(first, call("fetch_page", self.url))
+
+    def test_identity_time_and_access_checks_still_apply(self):
+        self.assertDenied(self.read(self.launch(agent="wrong")), call("fetch_page", self.url))
+        s = self.read(self.launch())
+        s.access.clock = lambda: int(time.time()) + 310  # Inside ordinary clock leeway
+        self.assertDenied(s, call("fetch_page", self.url))
+        s = self.read(self.launch())
+        agent_access.deprovision(self.fx.directory, "agent-1")
+        self.assertDenied(s, call("fetch_page", self.url), "deprovisioned")
+
+    def test_other_hits_still_block_and_spend(self):
+        s = self.read(self.launch())
+        s.blocked_tools.add("fetch_page")
+        self.assertDenied(s, call("fetch_page", self.url))
+        s.blocked_tools.clear()
+        self.assertDenied(s, call("fetch_page", self.url))
+
+    def test_issuer_alone_cannot_authorize_a_task_or_change_its_job_id(self):
+        self.launch()
+        with open(self.fx.path("token")) as f:
+            claims = agent_access.verify_token(f.read(), {ISSUER: ISSUER_HMAC}, AUDIENCE, time.time())
+        for change in (dict(jti="different"), dict(guardian_proof="0" * 64)):
+            self.fx.write("token", encode_hs256(dict(claims, **change), ISSUER_HMAC))
+            self.assertDenied(self.read(Sensor(self.fx.config())), call("fetch_page", self.url))
+        with self.assertRaises(ValueError):
+            agent_access.encode_task_token(
+                self.fx.claims(jti="job", exp=NOW + 30), ISSUER_HMAC, host_secret=ISSUER_HMAC,
+                owner="owner", agent="agent-1", request=dict(name="fetch_page", args=self.url))
+
+    def test_bad_posture_dead_store_and_existing_policies_cannot_be_bypassed(self):
+        s = self.read(self.launch())
+        self.fx.set_attestation(iat=int(time.time()), posture="fail")
+        self.assertDenied(s, call("fetch_page", self.url))
+        for policy in ("user_request", "delegated_approval"):
+            self.launch()
+            sensor = Sensor(dict(self.fx.config(), **{policy: {}}))
+            sensor.state["tainted_by"] = "read_file"
+            self.assertDenied(sensor, call("fetch_page", self.url))
+        s = self.read(self.launch())
+        os.mkdir(s.access.task.path)
+        self.assertDenied(s, call("fetch_page", self.url))
+
+    def test_ambiguous_json_or_an_inspection_fault_does_not_reach_the_server(self):
+        s = self.read(self.launch())
+        dst = io.StringIO()
+        for data in ['{"id":1,"id":2}', '{"id":NaN}']:
+            pump(io.StringIO(data + "\n"), dst, s.inspect_request, s)
+        with patch.object(s, "inspect_request", side_effect=RuntimeError):
+            pump(io.StringIO(json.dumps(call("fetch_page", self.url)) + "\n"),
+                 dst, s.inspect_request, s)
+        self.assertEqual(dst.getvalue(), "")
+
+    def test_real_proxy_forwards_only_the_original_once(self):
+        from test_sensor import Client
+        for name, args in [("fetch_page", self.url), ("Bash", self.command)]:
+            self.launch(name, args, job=name)
+            self.fx.write("config.json", json.dumps(self.fx.config()))
+            log = self.fx.path(name + ".calls")
+            client = Client([sys.executable, "-m", "guardian_sensor", "--config",
+                             self.fx.path("config.json"), "--", sys.executable,
+                             os.path.join(HERE, "fake_server.py")],
+                            dict(os.environ, PYTHONPATH=ROOT, GUARDIAN_CALLS=log), self.fx.tmp)
+            try:
+                client.call("tools/call", dict(name="fetch_page", arguments={}))
+                request = dict(name=name, arguments=args)
+                self.assertFalse(client.call("tools/call", request)["result"].get("isError"))
+                self.assertTrue(client.call("tools/call", request)["result"]["isError"])
+            finally:
+                client.close()
+                client.p.stdout.close()
+                client.p.stderr.close()
+            with open(log) as f:
+                self.assertEqual([json.loads(line)["arguments"] for line in f], [{}, args])
+
+    def test_bad_or_ambiguous_jobs_fail_at_issuance(self):
+        for options in ({"job": ""}, {"agent": ""}, {"aud": [AUDIENCE]},
+                        {"exp": int(time.time()) + 7200}, {"args": {}},
+                        {"args": dict(self.url, extra=True)}, {"args": {"command": 1}}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.launch(**options)
 
 
 class Tokens(Base):

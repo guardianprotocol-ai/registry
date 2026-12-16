@@ -80,6 +80,67 @@ keep the token, the attestation, the secrets and the directory out of reach of t
 own tools. An agent that can read its token file can hand its identity to anyone, and an
 agent that can write the attestation or the directory can grant itself access.
 
+## Automatic task intent
+
+When a trusted host starts a job with the user's original structured action, the
+proxy tracks it by default. The user asks once. There is no second confirmation,
+feature switch or manual grant. The host must have authenticated the owner and
+authorized the action **before** the agent reads any external content.
+
+Use this in a trusted local dispatcher that already issues the proxy's short-lived
+access tokens and checks host posture. Keep the local issuer and host keys separate.
+Never give either key to the agent or give the host key to an external issuer.
+Use the configured directory agent ID, a job ID stable across retries, and an
+audience bound to one backend and isolated workspace. Start a fresh proxy per job.
+
+```python
+import os
+import time
+from guardian_sensor.agent_access import encode_task_token
+
+def start_job(token_path, issuer_key, host_key, issuer, subject, agent, audience,
+              owner, job_id, original_action=None):
+    now = int(time.time())
+    claims = dict(iss=issuer, sub=subject, aud=audience, jti=job_id, iat=now, exp=now + 300)
+    token = encode_task_token(claims, issuer_key, host_secret=host_key,
+                              owner=owner, agent=agent, request=original_action)
+    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token)
+```
+
+Pass the original dispatch field directly, for example
+`{"name":"fetch_page","args":{"url":"https://docs.test/start"}}`. Only an exact
+tool with one string argument qualifies. A URL can resolve GP-0001. A complete
+command can resolve GP-0005. For free text, inferred steps or anything outside
+those shapes, omit the action. The proxy never treats model output, project
+files, tool traffic or MCP metadata as evidence of what the user wanted.
+
+Use the private `token_path`, `directory_path` and `posture` below. The dispatcher
+uses the local issuer key for identity and the posture key for a separate proof
+binding the owner and action digests to that job. No raw action goes in the token.
+The normal signed posture attestation is still required for task matching.
+Ordinary access tokens keep their existing behavior.
+
+- The token must be valid at launch and at use. Use one audience, an integer
+  `iat` and `exp`, and at most ten minutes of validity. No clock grace applies
+  to intent. Replacing the token cannot add an action to an existing session.
+- Keep the agent directory in a private writable host directory. The proxy stores
+  a job digest and consumption time in `guardian-task-uses.sqlite3` beside it.
+  All retries must use this same durable local ledger. Never reset or copy it
+  while jobs can still run. Separate machines do not share replay protection.
+- The first exact use spends the action even on a clean call or an independent
+  block. A storage failure leaves normal detection in force. Taint remains.
+  No other rule, pin, canary, access decision or delegated approval is waived.
+  [Manual confirmation](../sensor/README.md#confirm-one-user-request) and delegated
+  policies take precedence. The proxy closes a signed job's pipe on ambiguous
+  JSON or inspection faults.
+- The host must pin the backend, working directory, dependencies, environment
+  and destination policy. Matching an argument cannot verify redirect targets
+  or guarantee what a shell command will execute. If the host cannot enforce
+  those boundaries, leave the action out. Hooks and tool-only clients without
+  trusted dispatch context retain the [conservative blocks](DETECTION_COVERAGE.md#ordinary-work).
+
 ## Configuration
 
 ```json

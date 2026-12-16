@@ -289,6 +289,10 @@ class Sensor:
 
         # Decide only after ALL detectors, pins and canaries ran. Never reset taint.
         request = self.cfg.get("user_request")
+        if ("user_request" not in self.cfg and "delegated_approval" not in self.cfg
+                and self.access is not None and record.get("task_job")
+                and self.access.task.consume(msg, hits, self.access.clock)):
+            return None
         if isinstance(request, dict) and "delegated_approval" not in self.cfg:
             same_agent = self.access is None or (
                 record.get("agent") == request.get("agent")
@@ -437,7 +441,8 @@ def _reject_json_constant(value):
 
 def pump(src, dst, handler, sensor, reply_to=None):
     strict = sensor is not None and (
-        "delegated_approval" in sensor.cfg or "user_request" in sensor.cfg)
+        "delegated_approval" in sensor.cfg or "user_request" in sensor.cfg
+        or getattr(sensor.access, "task", None) is not None)
     for line in src:
         try:
             if strict:
