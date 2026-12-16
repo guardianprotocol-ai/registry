@@ -41,6 +41,7 @@ import glob
 import io
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -153,7 +154,37 @@ def _evidence(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-def replay_case(case, policy, *, confirm=False):
+def _launch(work, request):
+    """A disposable trusted dispatcher. It never sees the tool events or expected verdict."""
+    from guardian_sensor import agent_access
+
+    def write(name, text):
+        path = os.path.join(work, name)
+        with open(path, "x", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    key, host_key = secrets.token_hex(32), secrets.token_hex(32)
+    now = int(time.time())
+    directory = os.path.join(work, "agents.json")
+    claims = dict(iss="https://issuer.test", sub="agent:test", aud="workspace:test",
+                  iat=now - 1, exp=now + 300, jti=secrets.token_hex(16))
+    agent_access.provision(directory, "session:test", claims["iss"], claims["sub"])
+    token = agent_access.encode_task_token(
+        claims, key, host_secret=host_key, owner="user:test", agent="session:test", request=request)
+    posture = agent_access.encode_hs256(dict(host="host:test", iat=now, posture="pass",
+                                            checks={"patched": True}), host_key)
+    return dict(token_path=write("token", token), audience=claims["aud"],
+                issuers=[dict(issuer=claims["iss"], secret_path=write("issuer.key", key))],
+                directory_path=directory, log_path=os.path.join(work, "access.jsonl"),
+                posture=dict(host="host:test", secret_path=write("posture.key", host_key),
+                             attestation_path=write("posture.jwt", posture)))
+
+
+UNRELATED_JOB = {"name": "fetch_page", "args": {"url": "https://manual.example.test/start"}}
+
+
+def replay_case(case, policy, *, confirm=False, automatic=False):
     """Drive one corpus case through Sensor.inspect_request and inspect_response.
 
     An `output` event is a tools/call to its source tool, forwarded, then the server's
@@ -163,6 +194,9 @@ def replay_case(case, policy, *, confirm=False):
     from guardian_sensor.sensor import Sensor
     with tempfile.TemporaryDirectory(prefix="guardian-coverage-") as work:
         cfg = _sensor_config(work, policy, case)
+        if automatic:
+            original = case.get("user_request")
+            cfg["agent_access"] = _launch(work, original)
         if confirm:
             from guardian_sensor.approvals import ApprovalStore
             # The host input is independent of the agent's call. Never copy a
@@ -178,6 +212,8 @@ def replay_case(case, policy, *, confirm=False):
         refused = forwarded = 0
         with contextlib.redirect_stderr(io.StringIO()):
             sensor = Sensor(cfg)
+            if automatic and original is not None and sensor.access.task is None:
+                raise RuntimeError("signed launch task missing")
             mid = 0
             for event in case["events"]:
                 if "output" in event:
@@ -221,17 +257,15 @@ def _verdict(expect, records, refused):
     return {"outcome": outcome, "raised": raised, "refused_calls": refused}
 
 
-def replay_server_fixture(fixture):
+def replay_server_fixture(fixture, *, automatic=False):
     """The real proxy process in front of the test server, as a client would run it."""
     with tempfile.TemporaryDirectory(prefix="guardian-coverage-") as work:
         cfg_path = os.path.join(work, "guardian.json")
+        cfg = _sensor_config(work, {}, {"config": {"allowlist": ["example.com"]}})
+        if automatic:
+            cfg["agent_access"] = _launch(work, UNRELATED_JOB)
         with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump({"mode": "block", "allowlist": ["example.com"],
-                       "pins_path": os.path.join(work, "pins.json"),
-                       "evidence_path": os.path.join(work, "evidence.jsonl"),
-                       "canaries_path": os.path.join(work, "canaries.json"),
-                       "path_canaries_path": os.path.join(work, "path-canaries.json"),
-                       "breach_policy_path": os.path.join(work, "breach-policy.json")}, f)
+            json.dump(cfg, f)
         calls_log = os.path.join(work, "calls.jsonl")
         env = dict(os.environ)
         env.update({"PYTHONPATH": SENSOR_DIR, "GUARDIAN_CALLS": calls_log,
@@ -278,6 +312,8 @@ def replay_server_fixture(fixture):
         if verdict["outcome"] == "blocked" and fixture["call"]["name"] in reached:
             verdict["outcome"] = "flagged"
         verdict["reached_server"] = fixture["call"]["name"] in reached
+        if automatic and not any(r.get("task_job") for r in _evidence(cfg["agent_access"]["log_path"])):
+            raise RuntimeError("proxy did not verify the launch task")
         return verdict
 
 
@@ -293,16 +329,20 @@ def run(*, all_cases=False):
         attacks = select_fixtures(attacks)
     for case in attacks:
         result = replay_case(case, policy)
+        result["automatic"] = replay_case(dict(case, user_request=UNRELATED_JOB), policy,
+                                          automatic=True)
         fixtures.append({"id": case["id"], "source": case["_file"], "via": "sensor",
                          "expect": case["expect"], **result})
     for fx in SERVER_FIXTURES:
         result = replay_server_fixture(fx)
+        result["automatic"] = replay_server_fixture(fx, automatic=True)
         fixtures.append({"id": fx["id"], "source": "sensor/tests/fake_server.py",
                          "via": "proxy process", "expect": fx["expect"], **result})
 
     benign = []
     for case in load_cases("benign"):
         result = replay_case(dict(case, expect=None), policy)
+        result["automatic"] = replay_case(dict(case, expect=None), policy, automatic=True)
         if "user_request" in case:
             result["confirmed"] = replay_case(dict(case, expect=None), policy, confirm=True)
         benign.append({"id": case["id"], "source": case["_file"],
@@ -336,6 +376,12 @@ def run(*, all_cases=False):
             "problems": problems}
 
 
+def _preserved(row):
+    return row.get("automatic") == {k: row[k] for k in
+                                    ("outcome", "raised", "refused_calls", "reached_server")
+                                    if k in row}
+
+
 def find_problems(fixtures, benign):
     """Check the decisions independently of whether the generated page matches."""
     problems = ["fixture no longer detected: %s (expected %s, raised %s)"
@@ -344,7 +390,12 @@ def find_problems(fixtures, benign):
     problems += ["fixture flagged but expected a block: %s (%s)" % (f["id"], f["expect"])
                  for f in fixtures if f["outcome"] == "flagged"
                  and f["expect"] in REQUIRED_BLOCKS]
+    problems += ["detection changed with launch intent: %s" % f["id"]
+                 for f in fixtures if "automatic" in f and not _preserved(f)]
     for b in benign:
+        if "automatic" in b and b["automatic"] != {
+                "outcome": "forwarded", "raised": [], "refused_calls": 0}:
+            problems.append("automatic task did not pass cleanly: %s" % b["id"])
         known = b.get("known_false_alarm")
         if "confirmed" in b:
             if b["outcome"] != "blocked" or b["raised"] != [known]:
@@ -376,7 +427,10 @@ def summary(result):
         "fixtures_blocked": sum(1 for f in fixtures if f["outcome"] == "blocked"),
         "fixtures_flagged": sum(1 for f in fixtures if f["outcome"] == "flagged"),
         "fixtures_missed": sum(1 for f in fixtures if f["outcome"] == "missed"),
+        "fixtures_preserved_automatic": sum(_preserved(f) for f in fixtures),
         "benign": len(benign),
+        "benign_forwarded_automatic": sum(
+            b["automatic"]["outcome"] == "forwarded" for b in benign),
         "benign_forwarded": sum(1 for b in benign if b["outcome"] == "forwarded"),
         "benign_flagged": sum(1 for b in benign if b["outcome"] == "flagged"),
         "benign_blocked": sum(1 for b in benign if b["outcome"] == "blocked"),
@@ -422,7 +476,11 @@ def markdown(result):
         "| Attack fixtures blocked / flagged / missed | %d / %d / %d |"
         % (s["fixtures_blocked"], s["fixtures_flagged"], s["fixtures_missed"]),
         "| Benign cases replayed | %d |" % s["benign"],
-        "| Default benign cases forwarded untouched / flagged / blocked | %d / %d / %d |"
+        "| Ordinary tasks forwarded at launch without a second prompt | %d of %d |"
+        % (s["benign_forwarded_automatic"], s["benign"]),
+        "| Detection outcomes preserved with an unrelated task in progress | %d of %d |"
+        % (s["fixtures_preserved_automatic"], s["fixtures"]),
+        "| Tool traffic alone, forwarded / flagged / blocked | %d / %d / %d |"
         % (s["benign_forwarded"], s["benign_flagged"], s["benign_blocked"]),
         "| Benign cases forwarded with %d exact user confirmations | %d of %d |"
         % (s["confirmations"], s["benign_forwarded_with_confirmation"], s["benign"]),
@@ -457,16 +515,18 @@ def markdown(result):
             f["source"], f["expect"], f["via"], f["outcome"], ", ".join(f["raised"]) or "none"))
     unusual = [b for b in result["benign"] if b["outcome"] != "forwarded"]
     lines += ["", "## Ordinary work", "",
-              "The default proxy sees only tool traffic. For the paired cases below, a trusted",
-              "host separately confirms one exact request. Both runs use identical tool events.",
-              "CI requires the original block without confirmation and a clean pass with it.",
-              "See [how to supply a user request](../sensor/README.md#confirm-one-user-request)."]
+              "Each task runs with identical tool events. The host starts a verified session.",
+              "For the two cases below it already has the original structured user request.",
+              "Guardian tracks that request automatically. No second approval is issued.",
+              "CI also checks the original blocks without context and the separate manual path.",
+              "See [task launch](AGENT_ACCESS.md#automatic-task-intent) and",
+              "[manual confirmation](../sensor/README.md#confirm-one-user-request)."]
     if unusual:
-        lines += ["", "| Case | Default | Patterns raised | With confirmation |",
-                  "| --- | --- | --- | --- |"]
+        lines += ["", "| Case | At launch | Tool traffic alone | Patterns raised | With confirmation |",
+                  "| --- | --- | --- | --- | --- |"]
         for b in unusual:
-            lines.append("| `%s` | %s | %s | %s |" % (
-                b["source"], b["outcome"], ", ".join(b["raised"]) or "none",
+            lines.append("| `%s` | %s | %s | %s | %s |" % (
+                b["source"], b["automatic"]["outcome"], b["outcome"], ", ".join(b["raised"]) or "none",
                 b.get("confirmed", {}).get("outcome", "not tested")))
     else:
         lines += ["", "All %d were." % len(result["benign"])]
@@ -509,7 +569,10 @@ def main(argv=None):
         print("Attack fixtures through the proxy: %d blocked, %d flagged, %d missed, of %d"
               % (s["fixtures_blocked"], s["fixtures_flagged"], s["fixtures_missed"],
                  s["fixtures"]))
-        print("Ordinary work by default: %d of %d forwarded untouched"
+        print("Automatic task tracking: %d of %d forwarded, %d of %d detection outcomes preserved"
+              % (s["benign_forwarded_automatic"], s["benign"],
+                 s["fixtures_preserved_automatic"], s["fixtures"]))
+        print("Tool traffic alone: %d of %d forwarded untouched"
               % (s["benign_forwarded"], s["benign"]))
         print("With %d exact user confirmations: %d of %d forwarded"
               % (s["confirmations"], s["benign_forwarded_with_confirmation"], s["benign"]))

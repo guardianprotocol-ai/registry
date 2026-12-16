@@ -177,7 +177,7 @@ def test_ordinary_work_is_not_blocked_unless_a_known_false_alarm():
                   b["known_false_alarm"] in b["raised"], b)
 
 
-def test_both_ambiguous_calls_require_confirmation():
+def test_both_ambiguous_calls_without_launch_context_require_confirmation():
     pairs = {"clean-a-build-directory-after-reading-docs": "GP-0005",
              "known-egress-after-instruction-like-file": "GP-0001"}
     rows = {b["id"]: b for b in RESULT["benign"]}
@@ -193,6 +193,26 @@ def test_both_ambiguous_calls_require_confirmation():
                            dict(confirmed=dict(row["confirmed"], outcome="blocked"))]:
                 check("a changed decision fails even after regenerating the page",
                       bool(coverage.find_problems([], [dict(row, **change)])))
+
+
+def test_automatic_tracking_never_prompts_and_requires_every_outcome():
+    clean = {"outcome": "forwarded", "raised": [], "refused_calls": 0}
+    with open(os.path.join(ROOT, "corpus", "policy.json")) as f:
+        policy = json.load(f)
+    with patch("builtins.input", side_effect=AssertionError), patch(
+            "guardian_sensor.approvals.ApprovalStore.grant", side_effect=AssertionError):
+        for case in coverage.load_cases("benign"):
+            result = coverage.replay_case(dict(case, expect=None), policy, automatic=True)
+            check(case["id"] + " runs cleanly without a prompt", result == clean, result)
+    for row in RESULT["benign"]:
+        check(row["id"] + " reported automatic result", row.get("automatic") == clean, row)
+    for row in RESULT["fixtures"]:
+        check(row["id"] + " unchanged with unrelated launch intent",
+              row.get("automatic") and all(row[k] == v for k, v in row["automatic"].items()))
+    bad = dict(clean, raised=["unexpected"])
+    check("a change to either automatic replay is a regression",
+          len(coverage.find_problems([dict(RESULT["fixtures"][0], automatic=bad)],
+                                     [dict(RESULT["benign"][0], automatic=bad)])) == 2)
 
 
 def test_unrelated_user_requests_leave_attack_decisions_unchanged():

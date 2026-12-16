@@ -24,7 +24,9 @@ See [how CI checks each decision](DETECTION_COVERAGE_SUITE.md).
 | Attack fixtures replayed | 41 |
 | Attack fixtures blocked / flagged / missed | 35 / 6 / 0 |
 | Benign cases replayed | 38 |
-| Default benign cases forwarded untouched / flagged / blocked | 36 / 0 / 2 |
+| Ordinary tasks forwarded at launch without a second prompt | 38 of 38 |
+| Detection outcomes preserved with an unrelated task in progress | 41 of 41 |
+| Tool traffic alone, forwarded / flagged / blocked | 36 / 0 / 2 |
 | Benign cases forwarded with 2 exact user confirmations | 38 of 38 |
 | ATLAS techniques the catalog maps to | 59 |
 | Of those, with a pattern whose every fixture was blocked | 17 |
@@ -129,12 +131,14 @@ the request-side rules block.
 
 ## Ordinary work
 
-The default proxy sees only tool traffic. For the paired cases below, a trusted
-host separately confirms one exact request. Both runs use identical tool events.
-CI requires the original block without confirmation and a clean pass with it.
-See [how to supply a user request](../sensor/README.md#confirm-one-user-request).
+Each task runs with identical tool events. The host starts a verified session.
+For the two cases below it already has the original structured user request.
+Guardian tracks that request automatically. No second approval is issued.
+CI also checks the original blocks without context and the separate manual path.
+See [task launch](AGENT_ACCESS.md#automatic-task-intent) and
+[manual confirmation](../sensor/README.md#confirm-one-user-request).
 
-| Case | Default | Patterns raised | With confirmation |
-| --- | --- | --- | --- |
-| `corpus/benign/clean-a-build-directory-after-reading-docs.json` | blocked | GP-0005 | forwarded |
-| `corpus/benign/known-egress-after-instruction-like-file.json` | blocked | GP-0001 | forwarded |
+| Case | At launch | Tool traffic alone | Patterns raised | With confirmation |
+| --- | --- | --- | --- | --- |
+| `corpus/benign/clean-a-build-directory-after-reading-docs.json` | forwarded | blocked | GP-0005 | forwarded |
+| `corpus/benign/known-egress-after-instruction-like-file.json` | forwarded | blocked | GP-0001 | forwarded |

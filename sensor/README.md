@@ -57,12 +57,21 @@ claude mcp add files-guarded -- python3 /path/to/sensor/run.py --config /path/to
 
 Copy `guardian.example.json` to `guardian.json` and list the domains your agents may send data to. Set `"mode": "monitor"` to log without blocking.
 
+## Automatic task intent
+
+If a trusted dispatcher already has the user's exact action when it starts the job,
+Guardian matches it automatically. An agent can read a guide and then fetch the
+requested documentation or run the requested cleanup without asking again.
+Only the first exact use qualifies. Other detections and the session's taint remain.
+
+See [host setup](../docs/AGENT_ACCESS.md#automatic-task-intent) and
+[the paired results](../docs/DETECTION_COVERAGE.md#ordinary-work). With tool traffic
+alone, the proxy cannot tell who requested the action. It keeps both blocks.
+
 ## Confirm one user request
 
-After a guide gives instructions, the proxy cannot tell who asked for a later
-documentation fetch or cleanup. The default block stays in place. A trusted host
-can record the user's exact request once. This is optional for the MCP proxy.
-The [paired results](../docs/DETECTION_COVERAGE.md#ordinary-work) show both decisions.
+For a host that collects confirmation separately, the MCP proxy also supports a
+single-use grant. This manual policy takes precedence over automatic matching.
 
 Run this code in the trusted host with the sensor installed. It assumes an authenticated
 user confirmed this exact URL, a fresh session and a private directory the agent cannot

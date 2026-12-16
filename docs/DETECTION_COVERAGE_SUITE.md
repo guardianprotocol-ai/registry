@@ -35,11 +35,15 @@ full set, so a sample cannot replace the published results.
   under `GUARDIAN_ADD` (GP-0019). These run through the real proxy process in front of
   `sensor/tests/fake_server.py`, and the server's own call log decides whether the call
   reached it.
-- **Every benign corpus case**, through the same path. The default run has no
-  confirmation. For cases with `user_request`, a second run uses the same events and
-  a single-use grant in a throwaway host database. The host input is separate from
-  the agent's arguments. The combined count substitutes only these paired results
-  and counts every task once. The unconfirmed results remain visible.
+- **Every benign case twice**, once with tool traffic alone and once with a
+  disposable authenticated dispatcher. It passes any original `user_request`
+  into [task launch](AGENT_ACCESS.md#automatic-task-intent) before processing events.
+  Cases without that field get an ordinary identity token. No request is inferred
+  from a tool call or expected verdict. Tests forbid prompts and manual grants
+  on this path. The two cases with original requests also run a third time using
+  the separate manual confirmation store.
+- **Every detection case again**, with an unrelated signed job in progress.
+  Both server fixtures run through the proxy process in both configurations.
 
 Each fixture's outcome is **blocked** (refused before it was forwarded, and for the server
 fixtures, never seen by the server), **flagged** (recorded as evidence and forwarded), or
@@ -72,6 +76,9 @@ adds three things:
 - Ordinary work is flagged or blocked, unless the case names the exact, single
   pattern raised as a known false alarm. A second hit fails. Paired cases require
   both the original block without confirmation and a clean pass with it.
+- Any automatic task raises a pattern or refuses a call. No known-alarm exception
+  applies to that run. Any difference in a detection's outcome, raised pattern
+  IDs, refusal count or delivery to the test server also fails the check.
 - The generated page disagrees with the tree. Regenerating it with `--write`
   updates the evidence and still exits with status 1 for any of the problems above.
 
