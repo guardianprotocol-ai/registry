@@ -35,8 +35,11 @@ full set, so a sample cannot replace the published results.
   under `GUARDIAN_ADD` (GP-0019). These run through the real proxy process in front of
   `sensor/tests/fake_server.py`, and the server's own call log decides whether the call
   reached it.
-- **Every benign corpus case**, through the same path, which should be forwarded with
-  nothing recorded.
+- **Every benign corpus case**, through the same path. The default run has no
+  confirmation. For cases with `user_request`, a second run uses the same events and
+  a single-use grant in a throwaway host database. The host input is separate from
+  the agent's arguments. The combined count substitutes only these paired results
+  and counts every task once. The unconfirmed results remain visible.
 
 Each fixture's outcome is **blocked** (refused before it was forwarded, and for the server
 fixtures, never seen by the server), **flagged** (recorded as evidence and forwarded), or
@@ -67,7 +70,8 @@ adds three things:
   expected results in the test's block mode. It has no effect on deployed sensors
   or the review process for new rules.
 - Ordinary work is flagged or blocked, unless the case names the exact, single
-  pattern raised as a known false alarm. A second hit fails. A resolved alarm passes.
+  pattern raised as a known false alarm. A second hit fails. Paired cases require
+  both the original block without confirmation and a clean pass with it.
 - The generated page disagrees with the tree. Regenerating it with `--write`
   updates the evidence and still exits with status 1 for any of the problems above.
 

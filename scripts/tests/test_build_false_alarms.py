@@ -81,6 +81,20 @@ def test_the_page_names_its_denominator_and_interval():
           "never the ones a real deployment would find" in page, "the caveat is missing")
 
 
+def test_known_alarm_table_uses_the_actual_gate_output():
+    import rule_gate
+    report = builder.gate()
+    clean = sum(not b["raised"] for b in report["benign"])
+    check("the rule gate counts only untouched cases as clean",
+          "**Ordinary work left alone:** %d of %d" % (clean, len(report["benign"]))
+          in rule_gate.markdown(report))
+    page = builder.page_text(report).split("## Known false alarms", 1)[1]
+    for case in report["benign"]:
+        if case["verdict"] == "known false alarm":
+            check("the page lists " + case["id"],
+                  "| `%s` | %s |" % (case["id"], case["known"]) in page)
+
+
 def main():
     for fn in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         fn()

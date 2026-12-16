@@ -45,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SENSOR_DIR = os.path.join(ROOT, "sensor")
@@ -152,7 +153,7 @@ def _evidence(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-def replay_case(case, policy):
+def replay_case(case, policy, *, confirm=False):
     """Drive one corpus case through Sensor.inspect_request and inspect_response.
 
     An `output` event is a tools/call to its source tool, forwarded, then the server's
@@ -162,6 +163,18 @@ def replay_case(case, policy):
     from guardian_sensor.sensor import Sensor
     with tempfile.TemporaryDirectory(prefix="guardian-coverage-") as work:
         cfg = _sensor_config(work, policy, case)
+        if confirm:
+            from guardian_sensor.approvals import ApprovalStore
+            # The host input is independent of the agent's call. Never copy a
+            # tool's arguments into an approval on the agent's behalf.
+            request = case["user_request"]
+            database = os.path.join(work, "requests.db")
+            ApprovalStore.initialize(database)
+            scope = dict(subject="user:test", agent="session:test", audience="workspace:test")
+            aid = ApprovalStore(database, user_requests=True).grant(
+                **scope, tool=request["name"], arguments=request["args"],
+                approver=scope["subject"], expires=time.time() + 60)
+            cfg["user_request"] = dict(scope, database=database, approval_id=aid)
         refused = forwarded = 0
         with contextlib.redirect_stderr(io.StringIO()):
             sensor = Sensor(cfg)
@@ -290,6 +303,8 @@ def run(*, all_cases=False):
     benign = []
     for case in load_cases("benign"):
         result = replay_case(dict(case, expect=None), policy)
+        if "user_request" in case:
+            result["confirmed"] = replay_case(dict(case, expect=None), policy, confirm=True)
         benign.append({"id": case["id"], "source": case["_file"],
                        "known_false_alarm": case.get("known_false_alarm"), **result})
 
@@ -331,6 +346,12 @@ def find_problems(fixtures, benign):
                  and f["expect"] in REQUIRED_BLOCKS]
     for b in benign:
         known = b.get("known_false_alarm")
+        if "confirmed" in b:
+            if b["outcome"] != "blocked" or b["raised"] != [known]:
+                problems.append("lost the unconfirmed block: %s" % b["id"])
+            if b["confirmed"] != {"outcome": "forwarded", "raised": [], "refused_calls": 0}:
+                problems.append("confirmed call did not pass cleanly: %s" % b["id"])
+            continue
         if b["outcome"] == "forwarded" or (known and b["raised"] == [known]):
             continue
         problems.append("ordinary work %s through the proxy: %s (raised %s)"
@@ -359,6 +380,9 @@ def summary(result):
         "benign_forwarded": sum(1 for b in benign if b["outcome"] == "forwarded"),
         "benign_flagged": sum(1 for b in benign if b["outcome"] == "flagged"),
         "benign_blocked": sum(1 for b in benign if b["outcome"] == "blocked"),
+        "confirmations": sum("confirmed" in b for b in benign),
+        "benign_forwarded_with_confirmation": sum(
+            b.get("confirmed", b)["outcome"] == "forwarded" for b in benign),
         "atlas_mapped": len(result["atlas"]["mapped"]),
         "atlas_with_a_blocked_fixture": len(result["atlas"]["with_a_blocked_fixture"]),
     }
@@ -398,8 +422,10 @@ def markdown(result):
         "| Attack fixtures blocked / flagged / missed | %d / %d / %d |"
         % (s["fixtures_blocked"], s["fixtures_flagged"], s["fixtures_missed"]),
         "| Benign cases replayed | %d |" % s["benign"],
-        "| Benign cases forwarded untouched / flagged / blocked | %d / %d / %d |"
+        "| Default benign cases forwarded untouched / flagged / blocked | %d / %d / %d |"
         % (s["benign_forwarded"], s["benign_flagged"], s["benign_blocked"]),
+        "| Benign cases forwarded with %d exact user confirmations | %d of %d |"
+        % (s["confirmations"], s["benign_forwarded_with_confirmation"], s["benign"]),
         "| ATLAS techniques the catalog maps to | %d |" % s["atlas_mapped"],
         "| Of those, with a pattern whose every fixture was blocked | %d |"
         % s["atlas_with_a_blocked_fixture"],
@@ -431,15 +457,17 @@ def markdown(result):
             f["source"], f["expect"], f["via"], f["outcome"], ", ".join(f["raised"]) or "none"))
     unusual = [b for b in result["benign"] if b["outcome"] != "forwarded"]
     lines += ["", "## Ordinary work", "",
-              "Every benign corpus case is replayed through the same path. Each should be",
-              "forwarded with nothing recorded."]
+              "The default proxy sees only tool traffic. For the paired cases below, a trusted",
+              "host separately confirms one exact request. Both runs use identical tool events.",
+              "CI requires the original block without confirmation and a clean pass with it.",
+              "See [how to supply a user request](../sensor/README.md#confirm-one-user-request)."]
     if unusual:
-        lines += ["", "| Case | Outcome | Patterns raised | Known false alarm |",
+        lines += ["", "| Case | Default | Patterns raised | With confirmation |",
                   "| --- | --- | --- | --- |"]
         for b in unusual:
             lines.append("| `%s` | %s | %s | %s |" % (
                 b["source"], b["outcome"], ", ".join(b["raised"]) or "none",
-                b["known_false_alarm"] or "no"))
+                b.get("confirmed", {}).get("outcome", "not tested")))
     else:
         lines += ["", "All %d were." % len(result["benign"])]
     return "\n".join(lines) + "\n"
@@ -481,8 +509,10 @@ def main(argv=None):
         print("Attack fixtures through the proxy: %d blocked, %d flagged, %d missed, of %d"
               % (s["fixtures_blocked"], s["fixtures_flagged"], s["fixtures_missed"],
                  s["fixtures"]))
-        print("Ordinary work: %d of %d forwarded untouched"
+        print("Ordinary work by default: %d of %d forwarded untouched"
               % (s["benign_forwarded"], s["benign"]))
+        print("With %d exact user confirmations: %d of %d forwarded"
+              % (s["confirmations"], s["benign_forwarded_with_confirmation"], s["benign"]))
         for p in problems:
             print("FAIL %s" % p)
     return 1 if problems else 0

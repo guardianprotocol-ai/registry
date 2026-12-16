@@ -163,7 +163,7 @@ def compare(head, base):
 
 def markdown(result, diff=None):
     caught = sum(a["caught"] for a in result["attacks"])
-    clean = sum(b["verdict"] in ("clean", "known false alarm") for b in result["benign"])
+    clean = sum(not b["raised"] for b in result["benign"])
     lines = ["## Rule gate", "",
              f"**Attacks caught:** {caught} of {len(result['attacks'])}  ",
              f"**Ordinary work left alone:** {clean} of {len(result['benign'])}", ""]
@@ -242,10 +242,10 @@ def main():
         print(json.dumps(result, indent=2))
     else:
         caught = sum(a["caught"] for a in result["attacks"])
-        clean = sum(b["verdict"] in ("clean", "known false alarm") for b in result["benign"])
+        clean = sum(not b["raised"] for b in result["benign"])
         print(f"Attacks caught: {caught} of {len(result['attacks'])}")
         print(f"Ordinary work left alone: {clean} of {len(result['benign'])}"
-              f" ({sum(b['verdict'] == 'known false alarm' for b in result['benign'])} known false alarm tracked)")
+              f" (known false alarms: {sum(b['verdict'] == 'known false alarm' for b in result['benign'])})")
         if result["uncovered_drafts"]:
             print(f"Draft patterns without an attack case yet: {', '.join(result['uncovered_drafts'])}")
         for n in result["notices"]:

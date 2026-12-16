@@ -39,7 +39,7 @@ has done, reading local files and reaching out to nothing.
 
 The shared rule engine (`guardian_sensor/rules.py`) also has draft checks for GP-0004 to GP-0012 (memory writes, destructive actions, hidden content, credential file reads, agent-to-agent messages, writes to agent config files, source steering, runaway repetition, system prompt leaks). Those checks are covered by `tests/test_rules.py`, and each has a pattern file in `patterns/`. They stay draft until the scan has measured them against the reference agents.
 
-Every block or flag is written to `.guardian/evidence.jsonl`. If the sensor itself hits an error, it relays the message unchanged (fails open) and logs the fault.
+Every block or flag is written to `.guardian/evidence.jsonl`. By default, a proxy fault relays the message and logs the fault. The two approval modes close the pipe on a relay fault.
 
 ## Use it
 
@@ -56,6 +56,49 @@ claude mcp add files-guarded -- python3 /path/to/sensor/run.py --config /path/to
 ```
 
 Copy `guardian.example.json` to `guardian.json` and list the domains your agents may send data to. Set `"mode": "monitor"` to log without blocking.
+
+## Confirm one user request
+
+After a guide gives instructions, the proxy cannot tell who asked for a later
+documentation fetch or cleanup. The default block stays in place. A trusted host
+can record the user's exact request once. This is optional for the MCP proxy.
+The [paired results](../docs/DETECTION_COVERAGE.md#ordinary-work) show both decisions.
+
+Run this code in the trusted host with the sensor installed. It assumes an authenticated
+user confirmed this exact URL, a fresh session and a private directory the agent cannot
+access. The host puts the returned policy in the proxy's protected config.
+
+```python
+from guardian_sensor.approvals import ApprovalStore
+import time
+
+def confirm_fetch(database, user, session, audience):
+    store = ApprovalStore(database, user_requests=True)
+    scope = dict(subject=user, agent=session, audience=audience)
+    receipt = store.grant(**scope, tool="fetch_page",
+                          arguments={"url": "https://docs.test/start"},
+                          approver=user, expires=time.time() + 60)
+    return dict(scope, database=database, approval_id=receipt)
+```
+
+Call `ApprovalStore.initialize(database)` once with an absolute path to a new file.
+Set `config["user_request"]` to the returned policy before starting this user's proxy.
+Keep the database, its directory and config outside the agent's security principal.
+Never generate consent from a tool result, model output or a project file.
+
+* Bind the audience to a fixed backend and isolated workspace. Use a new identity
+  for each session. With `agent_access`, the verified directory agent ID and configured
+  audience must also match. A host must enforce these boundaries itself.
+* Only a plain `tools/call` with one string argument qualifies. An exact `url` can
+  resolve GP-0001. An exact `command` can resolve GP-0005. For cleanup, confirm the
+  complete command and bind the working directory and environment externally.
+  The proxy cannot validate what a command will execute or where a URL redirects.
+* The first matching use spends the grant, even before taint or a backend failure.
+  Expired, revoked or unavailable grants leave ordinary detection in force. The audit
+  stores a digest and decision. Use `store.revoke(receipt)` to cancel an unused grant.
+* Any other detection still applies. The session stays tainted. No approval fields
+  travel in the tool call. The separate [delegated gateway](../docs/DELEGATED_APPROVALS.md)
+  and client hooks do not accept this form of confirmation.
 
 ## Watch for your own secrets
 

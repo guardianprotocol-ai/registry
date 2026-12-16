@@ -96,7 +96,7 @@ def write_files(report, check=False):
 def page_text(report):
     benign = report.get("benign", [])
     total = len(benign)
-    known = {b["id"]: b.get("known_false_alarm") for b in benign if b.get("known_false_alarm")}
+    known = {b["id"]: b["known"] for b in benign if b.get("verdict") == "known false alarm"}
     lines = [
         "# False alarms",
         "",
@@ -118,10 +118,7 @@ def page_text(report):
         "difference readable, which is the same reason every cell in the attack matrix carries",
         "one.",
         "",
-        "**A pattern with no rule has no rate.** Six patterns are documented ideas with nothing",
-        "implemented. The gate reports them flagging nothing because there is nothing to flag,",
-        "and writing a zero there would claim a rule never false alarms about a rule that does",
-        "not exist.",
+        "**A pattern with no rule has no rate.** Only implemented rules have measurements.",
         "",
         "| Pattern | Flagged | Of | Rate | 95% interval |",
         "| --- | --- | --- | --- | --- |",
@@ -136,8 +133,9 @@ def page_text(report):
                      % (pattern, len(flagged), total, 100.0 * len(flagged) / total, low, high))
     lines += ["", "## Known false alarms", ""]
     if known:
-        lines.append("Marked in the case itself, never hidden. A reported false alarm becomes a")
-        lines.append("benign case, and one that is understood and not yet fixed says so.")
+        lines.append("These rates measure the default rules without user confirmation. See the")
+        lines.append("[paired proxy results](DETECTION_COVERAGE.md#ordinary-work) for the same")
+        lines.append("calls with an exact request confirmed by the host.")
         lines.append("")
         lines.append("| Case | Pattern |")
         lines.append("| --- | --- |")

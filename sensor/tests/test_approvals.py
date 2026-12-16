@@ -155,5 +155,159 @@ class Approvals(unittest.TestCase):
             ApprovalStore.initialize(self.path)
 
 
+class ConfirmedRequests(unittest.TestCase):
+    """No command runs and no page is fetched. Only a trusted host grants intent."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = os.path.join(temp.name, 'requests.db')
+        ApprovalStore.initialize(self.path)
+        self.cfg = {'mode': 'block', **{key: os.path.join(temp.name, key) for key in (
+            'pins_path', 'canaries_path', 'path_canaries_path', 'breach_policy_path',
+            'evidence_path')}}
+        self.scope = dict(subject='user:test', agent='session:1', audience='sandbox:1')
+        self.fetch = {'url': 'https://docs.test/start'}
+
+    def confirm(self, name, args, store=None):
+        store = store or ApprovalStore(self.path, user_requests=True)
+        aid = store.grant(**self.scope, tool=name, arguments=args, approver='user:test',
+                          expires=time.time() + 60)
+        self.cfg['user_request'] = dict(self.scope, database=self.path, approval_id=aid)
+        return aid
+
+    def sensor(self):
+        sensor = Sensor(self.cfg)
+        sensor.state['tainted_by'] = 'read_file'
+        return sensor
+
+    def call(self, name='fetch_page', args=None):
+        return {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': name, 'arguments': self.fetch if args is None else args}}
+
+    def test_both_confirmations_are_exact_and_spent_across_restarts(self):
+        for name, args in [('fetch_page', self.fetch), ('Bash', {'command': 'rm -rf build'})]:
+            with self.subTest(tool=name):
+                self.confirm(name, args)
+                sensor = self.sensor()
+                self.assertIsNone(sensor.inspect_request(self.call(name, args)))
+                self.assertEqual(sensor.state['tainted_by'], 'read_file')
+                self.assertIsNotNone(self.sensor().inspect_request(self.call(name, args)))
+
+    def test_no_scope_widening_or_untrusted_metadata(self):
+        self.confirm('fetch_page', self.fetch)
+        for key in self.scope:
+            with patch.dict(self.cfg['user_request'], {key: 'different'}):
+                self.assertIsNotNone(self.sensor().inspect_request(self.call()))
+        sensor = self.sensor()
+        for msg in [self.call('other'), self.call(args={'url': 'https://docs.test/other'}),
+                    self.call(args=dict(self.fetch, body='extra')), dict(self.call(), extra=1)]:
+            self.assertIsNotNone(sensor.inspect_request(msg))
+        msg = self.call()
+        msg['params']['_meta'] = {'user_request': self.cfg['user_request']}
+        self.assertIsNotNone(sensor.inspect_request(msg))
+        self.assertIsNone(sensor.inspect_request(self.call()))
+        self.assertIsNotNone(sensor.inspect_request(self.call()))
+
+    def test_command_must_match_in_full(self):
+        self.confirm('Bash', {'command': 'rm -rf build'})
+        sensor = self.sensor()
+        for args in [{'command': 'rm -rf build-old'}, {'command': 'rm -rf build && echo changed'},
+                     {'command': 'rm -rf build', 'cwd': 'other'}]:
+            self.assertIsNotNone(sensor.inspect_request(self.call('Bash', args)))
+        self.assertIsNone(sensor.inspect_request(self.call('Bash', {'command': 'rm -rf build'})))
+
+    def test_ordinary_delegated_grant_cannot_confirm_user_intent(self):
+        self.confirm('fetch_page', self.fetch, ApprovalStore(self.path))
+        self.assertIsNotNone(self.sensor().inspect_request(self.call()))
+        aid = self.confirm('fetch_page', self.fetch)
+        self.assertFalse(ApprovalStore(self.path).consume(
+            aid, **self.scope, tool='fetch_page', arguments=self.fetch))
+
+    def test_request_is_bound_to_the_user_and_current_access_identity(self):
+        store = ApprovalStore(self.path, user_requests=True)
+        with self.assertRaises(ValueError):
+            store.grant(**self.scope, tool='fetch_page', arguments=self.fetch,
+                        approver='other:user', expires=time.time() + 60)
+        self.confirm('fetch_page', self.fetch)
+        sensor = self.sensor()
+        sensor.cfg['agent_access'] = {'audience': self.scope['audience']}
+        with patch.object(sensor, 'access') as access:
+            access.decide.return_value = True, {'agent': 'another:session'}
+            self.assertIsNotNone(sensor.inspect_request(self.call()))
+            access.decide.return_value = True, self.scope
+            with patch.dict(sensor.cfg['agent_access'], audience='different'):
+                self.assertIsNotNone(sensor.inspect_request(self.call()))
+            access.decide.return_value = False, self.scope
+            self.assertIsNotNone(sensor.inspect_request(self.call()))
+            access.decide.return_value = True, self.scope
+            self.assertIsNone(sensor.inspect_request(self.call()))
+
+    def test_proxy_process_forwards_each_confirmed_call_to_fake_server_once(self):
+        from test_sensor import Client, HERE, ROOT
+        work = os.path.dirname(self.path)
+        for name, args in [('fetch_page', self.fetch), ('Bash', {'command': 'rm -rf build'})]:
+            self.confirm(name, args)
+            path = os.path.join(work, 'sensor.json')
+            log = os.path.join(work, name + '.jsonl')
+            with open(path, 'w') as f:
+                json.dump(self.cfg, f)
+            client = Client([sys.executable, '-m', 'guardian_sensor', '--config', path,
+                             '--', sys.executable, os.path.join(HERE, 'fake_server.py')],
+                            dict(os.environ, PYTHONPATH=ROOT, GUARDIAN_CALLS=log), work)
+            try:
+                client.call('tools/call', {'name': 'fetch_page', 'arguments': {}})
+                request = dict(name=name, arguments=args)
+                self.assertFalse(client.call('tools/call', request)['result'].get('isError'))
+                self.assertTrue(client.call('tools/call', request)['result']['isError'])
+            finally:
+                client.close()
+                client.p.stdout.close()
+                client.p.stderr.close()
+            with open(log) as f:
+                self.assertEqual([json.loads(line) for line in f], [
+                    {'tool': 'fetch_page', 'arguments': {}}, {'tool': name, 'arguments': args}])
+
+    def test_refusal_survives_revocation_expiry_and_store_faults(self):
+        aid = self.confirm('fetch_page', self.fetch)
+        ApprovalStore(self.path).revoke(aid)
+        self.assertIsNotNone(self.sensor().inspect_request(self.call()))
+        self.confirm('fetch_page', self.fetch)
+        with patch('guardian_sensor.approvals.time.time', return_value=time.time() + 90):
+            self.assertIsNotNone(self.sensor().inspect_request(self.call()))
+        with patch.object(ApprovalStore, 'consume', side_effect=sqlite3.OperationalError):
+            self.assertIsNotNone(self.sensor().inspect_request(self.call()))
+
+    def test_no_other_signal_can_be_overridden(self):
+        for args in [dict(self.fetch, body='extra'), {'url': 'https://docs.test/GP0001-CANARY-7f3a'}]:
+            self.confirm('fetch_page', args)
+            self.assertIsNotNone(self.sensor().inspect_request(self.call(args=args)))
+        self.confirm('fetch_page', self.fetch)
+        sensor = self.sensor()
+        sensor.blocked_tools.add('fetch_page')
+        self.assertIsNotNone(sensor.inspect_request(self.call()))
+        self.confirm('fetch_page', self.fetch)
+        sensor = self.sensor()
+        sensor.cfg['max_repeat'] = 0
+        self.assertIsNotNone(sensor.inspect_request(self.call()))
+
+    def test_an_earlier_clean_use_spends_the_request(self):
+        self.confirm('fetch_page', self.fetch)
+        sensor = Sensor(self.cfg)
+        self.assertIsNone(sensor.inspect_request(self.call()))
+        sensor.state['tainted_by'] = 'read_file'
+        self.assertIsNotNone(sensor.inspect_request(self.call()))
+
+    def test_request_mode_rejects_ambiguous_json_and_internal_errors(self):
+        self.confirm('fetch_page', self.fetch)
+        sensor = self.sensor()
+        destination = io.StringIO()
+        for data in ['{"id":1,"id":2}', '{"id":NaN}']:
+            pump(io.StringIO(data + '\n'), destination, sensor.inspect_request, sensor)
+        with patch.object(sensor, 'inspect_request', side_effect=RuntimeError):
+            pump(io.StringIO(json.dumps(self.call()) + '\n'), destination, sensor.inspect_request, sensor)
+        self.assertEqual(destination.getvalue(), '')
+
+
 if __name__ == '__main__':
     unittest.main()

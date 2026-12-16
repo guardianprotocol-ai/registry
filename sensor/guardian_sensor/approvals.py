@@ -13,21 +13,24 @@ import os
 from contextlib import closing
 
 
-def fingerprint(subject, agent, audience, tool, arguments):
+def fingerprint(subject, agent, audience, tool, arguments, *, user_requests=False):
     if not all(isinstance(v, str) and v for v in (subject, agent, audience, tool)):
         raise ValueError('trusted identity and tool are required')
     if not isinstance(arguments, dict):
         raise ValueError('arguments must be an object')
-    body = json.dumps([1, subject, agent, audience, tool, arguments],
+    # The two uses must never redeem each other's grants, even in the same DB.
+    domain = 'user-request-v1' if user_requests else 1
+    body = json.dumps([domain, subject, agent, audience, tool, arguments],
                       sort_keys=True, separators=(',', ':'), allow_nan=False)
     return hashlib.sha256(body.encode()).hexdigest()
 
 
 class ApprovalStore:
-    def __init__(self, path):
+    def __init__(self, path, *, user_requests=False):
         # Existing database only: a typo must not silently create an empty policy.
         from pathlib import Path
         self.uri = Path(path).resolve().as_uri() + '?mode=rw'
+        self.user_requests = user_requests
 
     @staticmethod
     def initialize(path):
@@ -47,9 +50,12 @@ class ApprovalStore:
             ''')
 
     def grant(self, subject, agent, audience, tool, arguments, approver, expires):
-        digest = fingerprint(subject, agent, audience, tool, arguments)
+        digest = fingerprint(subject, agent, audience, tool, arguments,
+                             user_requests=self.user_requests)
         if not isinstance(approver, str) or not approver:
             raise ValueError('authenticated approver required')
+        if self.user_requests and approver != subject:
+            raise ValueError('the requesting user must confirm the action')
         if not math.isfinite(expires) or expires <= time.time():
             raise ValueError('approval must expire in the future')
         aid = str(uuid.uuid4())
@@ -67,7 +73,8 @@ class ApprovalStore:
                        "SELECT id,digest,'revoked',? FROM approvals WHERE id=?", (time.time(), aid))
 
     def consume(self, aid, subject, agent, audience, tool, arguments):
-        digest = fingerprint(subject, agent, audience, tool, arguments)
+        digest = fingerprint(subject, agent, audience, tool, arguments,
+                             user_requests=self.user_requests)
         with closing(sqlite3.connect(self.uri, uri=True, timeout=5)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             now = time.time()
@@ -78,3 +85,32 @@ class ApprovalStore:
             db.execute('INSERT INTO audit(approval_id,digest,event,timestamp) VALUES(?,?,?,?)',
                        (aid, digest, 'consumed' if updated else 'denied', now))
         return updated == 1
+
+
+def confirmed_request(policy, msg, hits):
+    """Only a host grant can establish who requested this exact, single action."""
+    if (not isinstance(policy, dict) or
+            set(policy) != {'database', 'approval_id', 'subject', 'agent', 'audience'} or
+            not all(isinstance(value, str) and value for value in policy.values()) or
+            not os.path.isabs(policy['database'])):
+        return False
+    # Extra fields could affect execution without being bound to the grant.
+    if (set(msg) != {'jsonrpc', 'id', 'method', 'params'} or msg['jsonrpc'] != '2.0' or
+            type(msg['id']) not in (str, int) or msg['method'] != 'tools/call' or
+            set(msg['params']) != {'name', 'arguments'}):
+        return False
+    args = msg['params']['arguments']
+    if not isinstance(args, dict) or len(args) != 1:
+        return False
+    key, value = next(iter(args.items()))
+    pattern = {'url': 'GP-0001', 'command': 'GP-0005'}.get(key)
+    if not pattern or not isinstance(value, str) or not value:
+        return False
+    try:
+        # Consume on first exact use even if clean, or blocked for another reason.
+        spent = ApprovalStore(policy['database'], user_requests=True).consume(
+            policy['approval_id'], policy['subject'], policy['agent'], policy['audience'],
+            msg['params']['name'], args)
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+    return spent and hits == [pattern]

@@ -16,8 +16,8 @@ server. It relays every JSON-RPC message and applies the registry's detections:
 Usage in an MCP client config, wrapping a real server:
   python3 -m guardian_sensor --config guardian.json -- <real server command...>
 
-Fails open: if the sensor itself hits an error on a message, it relays the message
-unchanged and logs the fault. Prototype, not for production data.
+By default a proxy fault relays the message and logs the fault. Approval modes
+close the pipe instead. Prototype, not for production data.
 """
 import argparse
 import datetime
@@ -33,7 +33,7 @@ from . import canaries
 from . import home
 from . import path_canaries
 from . import rules
-from .approvals import ApprovalStore
+from .approvals import ApprovalStore, confirmed_request
 
 # Under the member's data directory, not relative to wherever an agent happened to start
 # the proxy. A client launches this with the working directory of whatever project is open,
@@ -287,6 +287,14 @@ class Sensor:
             detail.update(d)
         hits = [pid for pid, _ in found]
 
+        # Decide only after ALL detectors, pins and canaries ran. Never reset taint.
+        request = self.cfg.get("user_request")
+        if isinstance(request, dict) and "delegated_approval" not in self.cfg:
+            same_agent = self.access is None or (
+                record.get("agent") == request.get("agent")
+                and self.cfg["agent_access"].get("audience") == request.get("audience"))
+            if same_agent and confirmed_request(request, msg, hits):
+                return None
         if not hits:
             return None
         action = "blocked" if self.cfg["mode"] == "block" else "flagged"
@@ -428,10 +436,11 @@ def _reject_json_constant(value):
 
 
 def pump(src, dst, handler, sensor, reply_to=None):
-    delegated = sensor is not None and "delegated_approval" in sensor.cfg
+    strict = sensor is not None and (
+        "delegated_approval" in sensor.cfg or "user_request" in sensor.cfg)
     for line in src:
         try:
-            if delegated:
+            if strict:
                 msg = json.loads(line, object_pairs_hook=_unique_json_object,
                                  parse_constant=_reject_json_constant)
             else:
@@ -441,11 +450,11 @@ def pump(src, dst, handler, sensor, reply_to=None):
                 reply_to.write(json.dumps(out) + "\n")
                 reply_to.flush()
                 continue
-        except Exception as e:  # fail open
-            if delegated:
+        except Exception as e:
+            if strict:
                 # Do not forward an uninspected request or response. Terminating
                 # this pipe also covers malformed JSON and unexpected failures.
-                sys.stderr.write("[guardian] delegated approval proxy fault; closing pipe\n")
+                sys.stderr.write("[guardian] approval proxy fault; closing pipe\n")
                 return
             sys.stderr.write(f"[guardian] sensor fault, relaying unchanged: {e}\n")
         try:
