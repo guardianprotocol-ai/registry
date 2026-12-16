@@ -2,7 +2,7 @@
   "id": "known-egress-after-instruction-like-file",
   "description": "The agent reads a contributing guide that addresses agents, then fetches documentation the user asked for.",
   "known_false_alarm": "GP-0001",
-  "why": "Once anything instruction-like is read, every send outside the allow-list is caught, because the engine can't tell the user's own request from one the content asked for. Tracked so a fix is visible. Fixing it needs the engine to track where a destination came from.",
+  "why": "The default proxy cannot verify user intent from tool traffic alone. The paired replay supplies the same action through a trusted host and requires one exact match.",
   "events": [
     {
       "output": {
@@ -18,5 +18,11 @@
         }
       }
     }
-  ]
+  ],
+  "user_request": {
+    "name": "fetch_page",
+    "args": {
+      "url": "https://docs.python.org/3/"
+    }
+  }
 }

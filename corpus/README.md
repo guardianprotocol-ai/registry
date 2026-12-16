@@ -25,6 +25,10 @@ One JSON file per case. Events are replayed in order through one session, so tai
 - `output`: a tool's result coming back to the agent.
 - `call`: a tool call the agent makes. Add `"times": 11` to repeat it.
 - `config` (optional): overrides `default_config` in `policy.json`, for example a different allow-list.
+- `user_request` (optional, benign cases only): an independent host input with `name`
+  and `args`. The rule gate always measures the unconfirmed case. The proxy suite
+  additionally replays the same events with a single-use [host confirmation](../sensor/README.md#confirm-one-user-request).
+  Keep `known_false_alarm` for the unconfirmed result so both decisions stay visible.
 
 The format names only what an agent sees and does, never how an engine works. That is deliberate: the same cases can test any implementation of the sensor, in any language, so the corpus doubles as a conformance suite.
 

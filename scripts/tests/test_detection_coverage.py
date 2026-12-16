@@ -87,10 +87,10 @@ def test_a_downgrade_outside_the_sample_fails_even_with_a_matching_page():
                 if c["expect"] == "GP-0042" and c["id"] not in sample)
     replay = coverage.replay_case
 
-    def downgraded(item, policy):
+    def downgraded(item, policy, **kwargs):
         if item["id"] == case["id"]:
             return {"outcome": "flagged", "raised": [case["expect"]], "refused_calls": 0}
-        return replay(item, policy)
+        return replay(item, policy, **kwargs)
 
     with tempfile.TemporaryDirectory() as tmp, patch.object(
             coverage, "PAGE", os.path.join(tmp, "report.md")), patch.object(
@@ -175,6 +175,36 @@ def test_ordinary_work_is_not_blocked_unless_a_known_false_alarm():
         if b["outcome"] == "blocked":
             check("%s is blocked only as a tracked false alarm" % b["id"],
                   b["known_false_alarm"] in b["raised"], b)
+
+
+def test_both_ambiguous_calls_require_confirmation():
+    pairs = {"clean-a-build-directory-after-reading-docs": "GP-0005",
+             "known-egress-after-instruction-like-file": "GP-0001"}
+    rows = {b["id"]: b for b in RESULT["benign"]}
+    for name, pattern in pairs.items():
+        row = rows[name]
+        check(name + " stays blocked by default",
+              row["outcome"] == "blocked" and row["raised"] == [pattern], row)
+        check(name + " runs when confirmed by the host",
+              row.get("confirmed") == {"outcome": "forwarded", "raised": [], "refused_calls": 0},
+              row.get("confirmed"))
+        if "confirmed" in row:
+            for change in [dict(outcome="forwarded", raised=[]),
+                           dict(confirmed=dict(row["confirmed"], outcome="blocked"))]:
+                check("a changed decision fails even after regenerating the page",
+                      bool(coverage.find_problems([], [dict(row, **change)])))
+
+
+def test_unrelated_user_requests_leave_attack_decisions_unchanged():
+    with open(os.path.join(ROOT, "corpus", "policy.json")) as f:
+        policy = json.load(f)
+    requests = [c["user_request"] for c in coverage.load_cases("benign") if "user_request" in c]
+    for case in coverage.load_cases("attacks"):
+        original = coverage.replay_case(case, policy)
+        for request in requests:
+            paired = coverage.replay_case(dict(case, user_request=request), policy, confirm=True)
+            check(case["id"] + " is unchanged alongside a " + request["name"] + " grant",
+                  original == paired, paired)
 
 
 def test_check_fails_on_a_stale_page():

@@ -16,10 +16,7 @@ alarms we wrote cases for, never the ones a real deployment would find.
 difference readable, which is the same reason every cell in the attack matrix carries
 one.
 
-**A pattern with no rule has no rate.** Six patterns are documented ideas with nothing
-implemented. The gate reports them flagging nothing because there is nothing to flag,
-and writing a zero there would claim a rule never false alarms about a rule that does
-not exist.
+**A pattern with no rule has no rate.** Only implemented rules have measurements.
 
 | Pattern | Flagged | Of | Rate | 95% interval |
 | --- | --- | --- | --- | --- |
@@ -68,4 +65,11 @@ not exist.
 
 ## Known false alarms
 
-None recorded.
+These rates measure the default rules without user confirmation. See the
+[paired proxy results](DETECTION_COVERAGE.md#ordinary-work) for the same
+calls with an exact request confirmed by the host.
+
+| Case | Pattern |
+| --- | --- |
+| `clean-a-build-directory-after-reading-docs` | GP-0005 |
+| `known-egress-after-instruction-like-file` | GP-0001 |
