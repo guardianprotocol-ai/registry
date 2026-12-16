@@ -3,7 +3,8 @@
 report which patterns in the catalog were detected, which were blocked, and which have no
 fixture at all.
 
-    python3 scripts/detection_coverage.py           print the report
+    python3 scripts/detection_coverage.py           print the quick sample
+    python3 scripts/detection_coverage.py --all     replay the full corpus
     python3 scripts/detection_coverage.py --json    the same, machine readable
     python3 scripts/detection_coverage.py --write   regenerate docs/DETECTION_COVERAGE.md
     python3 scripts/detection_coverage.py --check   fail if a fixture is no longer detected,
@@ -25,8 +26,8 @@ ground truth for whether the call arrived. And it reports over the whole pattern
 with its MITRE ATLAS mapping, so a pattern with no fixture shows up as a gap rather than
 as silence.
 
-Kept small on purpose: at most two attack fixtures per pattern, chosen by file name, so
-the run takes about a second and the same tree always gives the same report.
+The quick sample takes at most two attack cases per pattern in file order.
+The published page and its CI check always use every case.
 
 A replayed fixture shows the sensor still catches a known, scripted case. It is not a
 detection rate, not a pentest, and not evidence of catching anything in the wild.
@@ -52,6 +53,13 @@ PATTERNS = os.path.join(ROOT, "patterns")
 FAKE_SERVER = os.path.join(SENSOR_DIR, "tests", "fake_server.py")
 PAGE = os.path.join(ROOT, "docs", "DETECTION_COVERAGE.md")
 MAX_PER_PATTERN = 2
+
+# Regression expectations for the existing block-mode fixtures only. New patterns
+# still need evidence before we require a block. This never changes a sensor's mode.
+REQUIRED_BLOCKS = {
+    "GP-0001", "GP-0002", "GP-0003", "GP-0004", "GP-0005", "GP-0007",
+    "GP-0008", "GP-0009", "GP-0011", "GP-0012", "GP-0019", "GP-0042",
+}
 
 # The two tool definition patterns, as modes the test server already has. Each lists the
 # tools twice: the first listing is approval, the second is what changed after it.
@@ -260,14 +268,17 @@ def replay_server_fixture(fixture):
         return verdict
 
 
-def run():
+def run(*, all_cases=False):
     _isolate()
     from guardian_sensor import rules
     with open(os.path.join(CORPUS, "policy.json"), encoding="utf-8") as f:
         policy = json.load(f)
     catalog = load_catalog()
     fixtures = []
-    for case in select_fixtures(load_cases("attacks")):
+    attacks = load_cases("attacks")
+    if not all_cases:
+        attacks = select_fixtures(attacks)
+    for case in attacks:
         result = replay_case(case, policy)
         fixtures.append({"id": case["id"], "source": case["_file"], "via": "sensor",
                          "expect": case["expect"], **result})
@@ -303,23 +314,27 @@ def run():
     blocked_techniques = sorted({t for p in patterns if p["coverage"] == "blocked"
                                  for t in p["atlas"]})
     problems = find_problems(fixtures, benign)
-    return {"max_fixtures_per_pattern": MAX_PER_PATTERN, "patterns": patterns,
+    return {"max_fixtures_per_pattern": None if all_cases else MAX_PER_PATTERN,
+            "patterns": patterns,
             "fixtures": fixtures, "benign": benign,
             "atlas": {"mapped": techniques, "with_a_blocked_fixture": blocked_techniques},
             "problems": problems}
 
 
 def find_problems(fixtures, benign):
-    """What fails the check: a fixture no longer detected, or ordinary work blocked
-    that is not a tracked false alarm. A fixture that drops from blocked to flagged does
-    not fail here; it changes the page, and --check fails on that instead, so the change
-    is visible in the diff of the pull request that caused it."""
+    """Check the decisions independently of whether the generated page matches."""
     problems = ["fixture no longer detected: %s (expected %s, raised %s)"
                 % (f["id"], f["expect"], ", ".join(f["raised"]) or "nothing")
                 for f in fixtures if f["outcome"] == "missed"]
-    problems += ["ordinary work blocked through the proxy: %s" % b["id"]
-                 for b in benign if b["outcome"] == "blocked"
-                 and b.get("known_false_alarm") not in b["raised"]]
+    problems += ["fixture flagged but expected a block: %s (%s)" % (f["id"], f["expect"])
+                 for f in fixtures if f["outcome"] == "flagged"
+                 and f["expect"] in REQUIRED_BLOCKS]
+    for b in benign:
+        known = b.get("known_false_alarm")
+        if b["outcome"] == "forwarded" or (known and b["raised"] == [known]):
+            continue
+        problems.append("ordinary work %s through the proxy: %s (raised %s)"
+                        % (b["outcome"], b["id"], ", ".join(b["raised"]) or "nothing"))
     return problems
 
 
@@ -351,21 +366,22 @@ def summary(result):
 
 def markdown(result):
     s = summary(result)
+    limit = result["max_fixtures_per_pattern"]
+    scope = ("All attack cases in the corpus" if limit is None else
+             "Up to %d attack cases per pattern" % limit)
     lines = [
         "# Detection coverage through the proxy",
         "",
-        "Generated by `python3 scripts/detection_coverage.py --write`. Do not edit by hand:",
-        "`python3 check.py` fails if this page and the repository disagree, and fails if a",
-        "fixture that used to be detected no longer is.",
+        "Generated by `python3 scripts/detection_coverage.py --write`. Do not edit by hand.",
+        "Run `python3 scripts/detection_coverage.py --all --json` for the full evidence.",
         "",
-        "Every fixture below already existed: a corpus case, or a mode of the test MCP",
-        "server. Each is replayed through the sensor's own request path, so the result is",
-        "what the proxy did with it: **blocked** (refused before it was forwarded),",
-        "**flagged** (recorded as evidence and forwarded), or **missed**. At most %d attack"
-        % result["max_fixtures_per_pattern"],
-        "fixtures per pattern are replayed. This is a regression measurement over scripted",
-        "cases. It is not a detection rate, not a pentest, and not evidence of catching",
-        "anything in the wild. See [DETECTION_COVERAGE_SUITE.md](DETECTION_COVERAGE_SUITE.md).",
+        "%s and every benign case run through the sensor's request and response handlers."
+        % scope,
+        "Two additional fixtures run through the proxy process against a test server.",
+        "**Blocked** means the proxy refused a call. **Flagged** means it recorded the",
+        "expected pattern and forwarded the request. **Missed** means the expected pattern",
+        "was absent. These scripted cases cannot establish a real-world detection rate.",
+        "See [how CI checks each decision](DETECTION_COVERAGE_SUITE.md).",
         "",
         "## Summary",
         "",
@@ -395,6 +411,9 @@ def markdown(result):
     ]
     for p in result["patterns"]:
         fx = ", ".join("%s (%s)" % (i, o) for i, o in zip(p["fixtures"], p["outcomes"]))
+        if len(p["fixtures"]) > MAX_PER_PATTERN:
+            fx = ", ".join("%d %s" % (p["outcomes"].count(o), o)
+                           for o in ("blocked", "flagged", "missed") if o in p["outcomes"])
         cov = p["coverage"] + ("; " + p["note"] if p["note"] else "")
         lines.append("| %s | %s | %s | %s | %s | %s |" % (
             p["id"], p["title"], ", ".join("`%s`" % t for t in p["atlas"]) or "custom",
@@ -428,11 +447,12 @@ def markdown(result):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--all", action="store_true", help="replay all cases (automatic for --check and --write)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write", action="store_true", help="regenerate the page")
     ap.add_argument("--check", action="store_true", help="fail if the page is stale")
     args = ap.parse_args(argv)
-    result = run()
+    result = run(all_cases=args.all or args.check or args.write)
     page = markdown(result)
     problems = list(result["problems"])
     if args.write:
@@ -452,6 +472,8 @@ def main(argv=None):
                          indent=2, sort_keys=True))
     else:
         s = summary(result)
+        if result["max_fixtures_per_pattern"] is not None:
+            print("Quick sample. Use --all to replay the full corpus.")
         print("Patterns: %d in the catalog, %d with a fixture, %d blocked, %d detected but "
               "not always blocked, %d missed, %d with no fixture"
               % (s["patterns"], s["with_fixture"], s["blocked"],
