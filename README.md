@@ -144,7 +144,7 @@ One command does each thing, and each asks before it changes anything.
 | `./guardian` | Start. Shows the drill, then asks what you want |
 | `./guardian drill` | Attack your own machine through your own sensor. Nothing leaves |
 | `./guardian protect` | Put the sensor in front of the MCP servers your agents use |
-| `./guardian verify` | Check those servers still answer, and really are behind the sensor |
+| `./guardian verify` | Check tool discovery through Guardian. [Use `--json` to require full coverage in CI](sensor/README.md#check-mcp-readiness) |
 | `./guardian measure` | Measure a real agent on your machine against these attacks |
 | `./guardian canary add` | Register a value the sensor should watch for leaving |
 | `./guardian report --preview` | The whole of what would be shared, before anything is |

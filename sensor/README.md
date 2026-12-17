@@ -29,6 +29,45 @@ pip install -e sensor/
 `guardian` with no arguments lists every command. `guardian status` says what this machine
 has done, reading local files and reaching out to nothing.
 
+## Check MCP readiness
+
+After `./guardian protect`, run `./guardian verify` to see which servers can list
+tools through the sensor. For a deployment check, use the same Guardian checkout
+and Python executable that created the wrappers.
+
+```bash
+./guardian verify --strict             # human-readable, fail on gaps
+./guardian verify --json --timeout 10  # same gate, seconds per server
+```
+
+For example, one verified server with three tools produces this report.
+
+```json
+{"bare": 0, "failures": {}, "invalid_configs": 0, "manual": 0, "ready": true, "tools": 3, "wrapped": 1}
+```
+
+Both flags require at least one recognized wrapper and every discovered entry
+to pass. Exit 0 means ready, 1 means verification failed, and 2 means invalid
+arguments. A successful check completes MCP initialization (2025-06-18), sends
+`notifications/initialized`, receives one complete, nonempty `tools/list` with
+distinct names and object input schemas, and observes a clean proxy exit. An error,
+an unexpected reply ID, a paginated result or a timeout fails the check.
+The default is 45 seconds per server. No tool is called.
+
+- `wrapped` counts recognized entries, including failures. `tools` counts tools
+  from successful entries. `failures` groups errors by reason, such as
+  `{"rpc_error": 1}`. JSON omits server names, paths, arguments and reply bodies.
+- `bare` includes unrecognized launchers. `manual` counts read-only Codex TOML
+  entries. Neither is launched. `invalid_configs` counts unreadable or malformed
+  client files, including a present TOML file on Python without `tomllib`.
+  Any of these gaps fails strict mode. Plain `verify` keeps empty inventories
+  informational and warns about gaps alongside successful wrappers.
+
+Only run this on trusted configurations. It starts real local processes and
+normal sensor pinning and evidence writes can occur. Use an isolated home and
+disposable settings in CI. A pass describes discovery through supported local
+configs. It cannot establish that a client uses them or that blocking is enabled.
+
 ## What it catches today
 
 | Pattern | What the sensor does |

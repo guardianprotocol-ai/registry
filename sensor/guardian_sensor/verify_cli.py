@@ -1,145 +1,234 @@
-"""Check that a protected server still works, and that the sensor is really in the way.
+"""Check MCP tool discovery through configured Guardian wrappers. Python 3.9+.
 
-Editing a config says a change was written. It does not say the agent can still reach
-its tools, and that is the thing most likely to have gone wrong: a path that is right on
-this machine and wrong in the client's working directory, a python that is not on the
-client's PATH, a server that needed an environment variable the wrapper dropped. A
-member who finds out by their agent quietly losing a tool will uninstall this, and they
-will be right to.
-
-So each wrapped server is started exactly as the client would start it, asked for its
-tools, and the answer is read back. A tool list that comes back proves two things at
-once: the server still works, and the sensor relayed it, because there is no other way
-for the answer to arrive.
-
-Nothing is attacked and nothing is written. This is a question, not an exercise.
-
-Python 3.9+ standard library only.
+Start trusted local commands just as a client would. Only initialize and list tools.
+A listing checks connectivity, not whether a particular tool call would be allowed.
 """
+
 import argparse
+from collections import Counter
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 
-from . import called, clients, paint
+from . import called, clients, paint, sensor
 
-# A server that has not answered by now is not going to. Long enough for a cold npx
-# download on a slow morning, short enough that a person does not think it has hung.
 TIMEOUT = 45
+PROTOCOL = "2025-06-18"
+# Never print server messages, process errors, arguments or environment values.
+REASONS = {
+    "start_failed": "could not start the configured command",
+    "timeout": "timed out",
+    "rpc_error": "the server returned a JSON-RPC error",
+    "invalid_reply": "missing, malformed or mismatched JSON-RPC response",
+    "invalid_initialize": "the server did not confirm MCP tool discovery",
+    "invalid_tools": "the tool list is malformed",
+    "empty_list": "the server returned no tools",
+    "incomplete_list": "the server returned a partial tool list",
+    "exit_error": "the process exited with an error",
+}
+
+
+class _Failure(Exception):
+    """Only fixed reason codes cross the boundary into the report."""
+
+
+def _exchange(process):
+    def send(message):
+        message["jsonrpc"] = "2.0"
+        process.stdin.write(json.dumps(message).encode() + b"\n")
+        process.stdin.flush()
+
+    def request(number, method, params):
+        send({"id": number, "method": method, "params": params})
+        # Logging notifications can precede either response. Never count them
+        # as an answer or allow an unlimited stream to consume memory.
+        for _ in range(128):
+            line = process.stdout.readline(4 * 1024 * 1024)
+            if not line.endswith(b"\n"):
+                raise _Failure("invalid_reply")
+            msg = json.loads(line.decode("utf-8"), object_pairs_hook=sensor._unique_json_object,
+                             parse_constant=sensor._reject_json_constant)
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                raise _Failure("invalid_reply")
+            if "id" not in msg and isinstance(msg.get("method"), str):
+                continue
+            if type(msg.get("id")) is not int or msg["id"] != number or "method" in msg:
+                raise _Failure("invalid_reply")
+            if "error" in msg:
+                raise _Failure("rpc_error")
+            if not isinstance(msg.get("result"), dict):
+                raise _Failure("invalid_reply")
+            return msg["result"]
+        raise _Failure("invalid_reply")
+
+    init = request(1, "initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                     "clientInfo": {"name": "guardian-verify", "version": "1"}})
+    caps = init.get("capabilities")
+    info = init.get("serverInfo")
+    if (init.get("protocolVersion") != PROTOCOL or not isinstance(caps, dict)
+            or not isinstance(caps.get("tools"), dict) or init.get("isError")
+            or not isinstance(info, dict)
+            or not all(isinstance(info.get(k), str) and info[k] for k in ("name", "version"))):
+        raise _Failure("invalid_initialize")
+    send({"method": "notifications/initialized"})
+    result = request(2, "tools/list", {})
+    tools = result.get("tools")
+    if not isinstance(tools, list) or result.get("isError"):
+        raise _Failure("invalid_tools")
+    names = set()
+    for tool in tools:
+        if (not isinstance(tool, dict) or not isinstance(tool.get("name"), str)
+                or not tool["name"].strip() or tool["name"] in names
+                or not isinstance(tool.get("inputSchema"), dict)
+                or tool["inputSchema"].get("type") != "object"):
+            raise _Failure("invalid_tools")
+        names.add(tool["name"])
+    # The sensor pins one complete listing. Never present one page as the full set.
+    if result.get("nextCursor") is not None:
+        raise _Failure("incomplete_list")
+    if not tools:
+        raise _Failure("empty_list")
+    return len(tools)
 
 
 def ask(entry, timeout=TIMEOUT):
-    """Start this server the way a client would and ask what tools it has.
-
-    Returns (ok, detail, tool_count).
-    """
-    command = [entry.get("command")] + list(entry.get("args") or [])
-    command = [c for c in command if isinstance(c, str)]
-    if not command:
-        return False, "there is no command to run", 0
-    env = dict(os.environ)
-    env.update({k: v for k, v in (entry.get("env") or {}).items()
-                if isinstance(v, str)})
+    """Return (ok, reason code, tool count) under one deadline for both replies."""
+    args = entry.get("args", [])
+    env = entry.get("env", {})
+    if (not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+            or not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values())):
+        return False, "start_failed", 0
     try:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, bufsize=1, env=env,
-                                   cwd=entry.get("cwd") or None)
-    except (OSError, ValueError) as e:
-        return False, "it could not be started: %s" % e, 0
+        process = subprocess.Popen(
+            [entry.get("command")] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env={**os.environ, **env}, cwd=entry.get("cwd") or None,
+            start_new_session=os.name == "posix")
+    except (OSError, TypeError, ValueError):
+        return False, "start_failed", 0
 
-    def send(n, method, params=None):
-        process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": method,
-                                        "params": params or {}}) + "\n")
-        process.stdin.flush()
-        return process.stdout.readline()
+    # A blocking readline cannot enforce a deadline. One worker owns both pipes,
+    # including close, so a partial line cannot block the caller during cleanup.
+    result = (False, "invalid_reply", 0)
 
-    try:
-        send(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                               "clientInfo": {"name": "guardian-verify",
-                                              "version": "0"}})
-        line = send(2, "tools/list")
-        answer = json.loads(line) if line else {}
-        tools = ((answer.get("result") or {}).get("tools")) or []
-        if not line:
-            return False, "it started but answered nothing", 0
-        return True, "", len(tools)
-    except (json.JSONDecodeError, OSError, ValueError) as e:
-        return False, "its answer could not be read: %s" % e, 0
-    finally:
+    def exchange():
+        nonlocal result
         try:
-            process.stdin.close()
-        except (BrokenPipeError, OSError):
+            with process.stdin, process.stdout:
+                count = _exchange(process)
+            result = (True, "", count)
+        except _Failure as exc:
+            result = (False, exc.args[0], 0)
+        except (OSError, ValueError, RecursionError):
             pass
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
+
+    worker = threading.Thread(target=exchange, daemon=True)
+    deadline = time.monotonic() + timeout
+    try:
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            return False, "timeout", 0
+        if not result[0]:
+            return result
+        if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+            return False, "exit_error", 0
+        return result
+    except subprocess.TimeoutExpired:
+        return False, "timeout", 0
+    finally:
+        if process.returncode is None:
+            # The proxy starts the server. Stop both, never the caller's group.
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except (PermissionError, ProcessLookupError):
+                # macOS can report EPERM for a group whose last member just exited.
+                if process.poll() is None:
+                    process.kill()
+            process.wait()
+            worker.join(timeout=0.2)
+
+
+def _wrapped(entry):
+    # Recognize the launcher written by protect in this installation. A path
+    # somewhere in the arguments of an unrelated command is not a wrapper.
+    args = entry.get("args")
+    return (entry.get("command") == sys.executable and isinstance(args, list)
+            and len(args) >= 5 and args[0] == clients.RUN_PY and args[1] == "--config"
+            and isinstance(args[2], str) and args[3] == clients.SEPARATOR
+            and isinstance(args[4], str) and bool(args[4]))
 
 
 def main(argv=None, out=sys.stdout):
     ap = argparse.ArgumentParser(
         prog="%s verify" % called.invocation(),
-        description="Check that protected servers still work and are really protected")
-    ap.add_argument("--timeout", type=int, default=TIMEOUT)
+        description="Check MCP tool discovery. Starts configured wrappers on this machine.")
+    ap.add_argument("--timeout", type=int, default=TIMEOUT, help="seconds per server (default 45)")
+    ap.add_argument("--strict", action="store_true",
+                    help="require a nonempty inventory with every server verified")
+    ap.add_argument("--json", action="store_true",
+                    help="print only counts and fixed reasons for CI (implies --strict)")
     a = ap.parse_args(argv)
+    if not 0 < a.timeout <= threading.TIMEOUT_MAX:
+        ap.error("--timeout must be positive and within the system timer range")
 
-    found = clients.discover()
-    wrapped = [f for f in found if clients.is_wrapped(f[4])]
-    bare = [f for f in found if not clients.is_wrapped(f[4])]
+    invalid = set()
+    found = clients.discover(invalid)
+    manual = clients.discover_read_only(invalid)
+    wrapped = [f for f in found if _wrapped(f[4])]
+    bare = [f for f in found if not _wrapped(f[4])]
+    failures = Counter()
+    total = 0
+    for client, path, where, name, entry in wrapped:
+        if not a.json:
+            label = name if where == client["name"] else "%s (%s)" % (name, where)
+            out.write("  %-28s " % label[:28])
+            out.flush()
+        ok, reason, tools = ask(entry, timeout=a.timeout)
+        if not ok:
+            failures[reason] += 1
+        total += tools
+        if not a.json:
+            if ok:
+                out.write("%s, %d tool%s through the sensor\n"
+                          % (paint.paint("answers", "good", out), tools,
+                             "" if tools == 1 else "s"))
+            else:
+                out.write("%s: %s\n" % (paint.paint("failed", "bad", out), REASONS[reason]))
+
+    ready = bool(wrapped) and not (failures or bare or manual or invalid)
+    if a.json:
+        print(json.dumps({"ready": ready, "wrapped": len(wrapped), "tools": total,
+                          "bare": len(bare), "manual": len(manual),
+                          "invalid_configs": len(invalid), "failures": failures},
+                         sort_keys=True), file=out)
+        return int(not ready)
 
     if not found:
-        out.write("No MCP servers found, so there is nothing to check.\n")
-        return 0
-    if not wrapped:
-        out.write("%d server%s found and none is behind the sensor.\n"
-                  % (len(found), "" if len(found) == 1 else "s"))
-        out.write("Nothing is being inspected. To change that:  %s protect\n"
-                  % called.invocation())
-        return 1
-
-    out.write("Starting %d protected server%s the way your client would, and asking "
-              "each for its tools.\n\n" % (len(wrapped), "" if len(wrapped) == 1 else "s"))
-    broken = 0
-    for client, path, where, name, entry in wrapped:
-        label = name if where == client["name"] else "%s (%s)" % (name, where)
-        out.write("  %-28s " % label[:28])
-        out.flush()
-        ok, detail, tools = ask(entry, timeout=a.timeout)
-        if ok:
-            out.write("%s, %d tool%s through the sensor\n"
-                      % (paint.paint("answers", "good", out), tools,
-                         "" if tools == 1 else "s"))
-        else:
-            broken += 1
-            out.write("%s: %s\n" % (paint.paint("does not answer", "bad", out), detail))
-
-    out.write("\n")
-    if broken:
-        out.write("%d of %d protected servers did not answer.\n"
-                  % (broken, len(wrapped)))
-        out.write("An agent reaching one of those has quietly lost a tool, which is "
-                  "worse than not\nhaving protected it. Put them back with:  %s protect "
-                  "--remove\n" % called.invocation())
-        return 1
-
-    out.write("%s Every protected server answered, which means the server still works "
-              "and the\nsensor relayed it: there is no other path for the answer to "
-              "arrive by.\n"
-              % paint.paint("Good.", "good", out))
+        out.write("No MCP servers found in supported JSON configs.\n")
+    elif not wrapped:
+        out.write("Nothing is being inspected through a recognized wrapper.\n")
+    if failures:
+        out.write("%d of %d wrapped servers failed verification.\n"
+                  % (sum(failures.values()), len(wrapped)))
+        out.write("If your agent quietly lost a tool, check the command and config. "
+                  "To undo wrapping: %s protect --remove\n" % called.invocation())
     if bare:
-        # Said after the good news rather than instead of it. A partly protected machine
-        # is the state somebody is most likely to mistake for a protected one.
-        out.write("\n%d server%s still outside the sensor: %s\n"
-                  % (len(bare), " is" if len(bare) == 1 else "s are",
-                     ", ".join(f[3] for f in bare[:6])))
-        out.write("Those are not being inspected. %s protect covers them.\n"
-                  % called.invocation())
-    manual = clients.discover_read_only()
+        out.write("%d unverified server(s): %s. Review with %s protect --print-only.\n"
+                  % (len(bare), ", ".join(f[3] for f in bare[:6]), called.invocation()))
     if manual:
-        out.write("\n%d server%s in a config this cannot change: %s\n"
-                  % (len(manual), "" if len(manual) == 1 else "s",
-                     ", ".join(n for _, _, n, _ in manual[:6])))
-        out.write("%s protect shows the lines to add by hand.\n" % called.invocation())
-    return 0
+        out.write("%d server(s) in read-only configs need manual review: %s\n"
+                  % (len(manual), ", ".join(n for _, _, n, _ in manual[:6])))
+    if invalid:
+        out.write("%d client config(s) could not be fully read.\n" % len(invalid))
+    if ready:
+        out.write("All %d wrapped server(s) returned tool lists.\n" % len(wrapped))
+    if a.strict:
+        return int(not ready)
+    return int(bool(failures) or (bool(found) and not wrapped))

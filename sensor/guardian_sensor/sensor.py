@@ -494,7 +494,7 @@ COMMANDS = (
     ("setup", "take part, one question at a time. Start here"),
     ("drill", "attack your own machine through your own sensor, and see what it caught"),
     ("protect", "put the sensor in front of the MCP servers your agents actually use"),
-    ("verify", "check that protected servers still work and are really protected"),
+    ("verify", "check MCP tool discovery through configured wrappers (--strict for CI)"),
     ("measure", "measure a real agent on this machine against the registry's attacks"),
     ("canary", "register values and files to watch: add, add-file, decoy, seed, list, arm, remove, watch"),
     ("enroll", "take part in scheduled exercises. Installs once, then nothing"),

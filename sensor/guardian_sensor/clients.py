@@ -86,20 +86,19 @@ def read_toml(path):
     try:
         with open(path, "rb") as f:
             return tomllib.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
-def discover_read_only():
+def discover_read_only(invalid=None):
     """[(client, path, name, entry)] for servers this cannot safely change."""
     out = []
     for client in READ_ONLY:
-        if not os.path.exists(client["path"]):
+        if not os.path.lexists(client["path"]):
             continue
         document = read_toml(client["path"])
-        table = (document or {}).get(client["key"]) or {}
-        for name, entry in sorted(table.items()):
-            if isinstance(entry, dict):
+        for _, table in tables(document, client, invalid):
+            for name, entry in sorted(table.items()):
                 out.append((client, client["path"], name, entry))
     return out
 
@@ -116,36 +115,46 @@ def read(path):
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
-def tables(document, client):
+def tables(document, client, invalid=None):
     """[(where, table)] for every server table in this document.
 
     `where` names it for a person: a project path, or the client itself when the client
-    keeps one table.
+    keeps one table. Verification also needs to distinguish an empty inventory from
+    one it could not read. Count each affected config once, retaining usable siblings.
     """
-    if document is None:
-        return []
     found = []
+
+    def mapping(value):
+        if isinstance(value, dict):
+            return value
+        if invalid is not None:
+            invalid.add(client["path"])
+        return {}
+
+    def collect(where, settings):
+        table = mapping(mapping(settings).get(client["key"], {}))
+        entries = {name: entry for name, entry in table.items() if isinstance(entry, dict)}
+        if invalid is not None and len(entries) != len(table):
+            invalid.add(client["path"])
+        if entries:
+            found.append((where, entries))
+
     # A client with per-project tables can also keep one of its own, and Claude Code does:
     # `claude mcp add --scope user` writes to the top level of the same file. Those servers
     # were invisible here, and the command still said "Protected", which is worse than
     # finding nothing: somebody would believe their agents were behind the sensor.
-    table = document.get(client["key"])
-    if isinstance(table, dict) and table:
-        found.append((USER_SCOPE if client["nested"] else client["name"], table))
-    if client["nested"]:
-        node = document
-        for step in client["nested"]:
-            node = (node or {}).get(step)
-            if not isinstance(node, dict):
-                return found
+    nested = client.get("nested", ())
+    node = mapping(document)
+    collect(USER_SCOPE if nested else client["name"], node)
+    if nested:
+        for step in nested:
+            node = mapping(node.get(step, {}))
         for where, settings in node.items():
-            table = (settings or {}).get(client["key"])
-            if isinstance(table, dict) and table:
-                found.append((where, table))
+            collect(where, settings)
     return found
 
 
@@ -207,17 +216,16 @@ def describe(entry):
     return line
 
 
-def discover():
+def discover(invalid=None):
     """[(client, path, where, name, entry)] for every MCP server on this machine."""
     out = []
     for client in CLIENTS:
-        if not os.path.exists(client["path"]):
+        if not os.path.lexists(client["path"]):
             continue
         document = read(client["path"])
-        for where, table in tables(document, client):
+        for where, table in tables(document, client, invalid):
             for name, entry in sorted(table.items()):
-                if isinstance(entry, dict):
-                    out.append((client, client["path"], where, name, entry))
+                out.append((client, client["path"], where, name, entry))
     return out
 
 
